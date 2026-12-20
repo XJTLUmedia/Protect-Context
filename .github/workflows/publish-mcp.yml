@@ -3,8 +3,8 @@
 # the npm or PyPI packages.
 # Docs: https://modelcontextprotocol.io/registry/github-actions
 #
-# A GitHub Release that also creates a new v* tag starts this workflow twice.
-# The second publish of the same server.json version can be rejected.
+# A tag and a release can refer to the same version. Serialize both events
+# and check the registry before requesting an OIDC token.
 
 name: Publish to MCP Registry
 
@@ -22,20 +22,65 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       id-token: write # Required for OIDC authentication
       contents: read
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install mcp-publisher
+      - name: Install verified MCP publisher
+        env:
+          VERSION: v1.8.41
+          SHA256: 19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821
         run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+            "https://github.com/modelcontextprotocol/registry/releases/download/$VERSION/mcp-publisher_linux_amd64.tar.gz" \
+            --output publisher.tgz
+          echo "$SHA256  publisher.tgz" | sha256sum --check
+          tar -xzf publisher.tgz mcp-publisher
+
+      - name: Validate manifest and check for a duplicate publication
+        id: manifest
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/mcp-publisher" validate server.json
+          python3 -I - <<'PY'
+          import json
+          import os
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import urlopen
+
+          with open("server.json", encoding="utf-8") as source:
+              server = json.load(source)
+          version = server["version"]
+          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit("Tag must match the version in server.json")
+          name = quote(server["name"], safe="")
+          url = f"https://registry.modelcontextprotocol.io/v0.1/servers/{name}/versions/{quote(version, safe='')}"
+          try:
+              with urlopen(url, timeout=20) as response:
+                  existing = json.load(response)["server"]
+              if (existing["name"], existing["version"]) != (server["name"], version):
+                  raise SystemExit("Unexpected registry response")
+              print("Version already published. Skipping the duplicate event.")
+          except HTTPError as exc:
+              if exc.code != 404:
+                  raise
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  print("publish=true", file=output)
+          PY
 
       - name: Authenticate to MCP Registry
-        run: ./mcp-publisher login github-oidc
+        if: steps.manifest.outputs.publish == 'true'
+        run: "$RUNNER_TEMP/mcp-publisher login github-oidc"
 
       - name: Publish server to MCP Registry
-        run: ./mcp-publisher publish
+        if: steps.manifest.outputs.publish == 'true'
+        run: "$RUNNER_TEMP/mcp-publisher publish"

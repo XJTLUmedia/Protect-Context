@@ -199,7 +199,7 @@ if (process.argv.includes("--check")) {
   // Byte-exact on the deterministic part: only the dictionary row count in the
   // header may follow the committed rows instead of the installed snapshot.
   const expectedHead = built.head.replace(COUNT_LINE, `$1${committed?.rows.length}`);
-  if (committed === null || committed.head !== expectedHead || !committed.rows.every((row) => DICTIONARY_ROW.test(row))) {
+  if (committed === null || committed.rows.length === 0 || committed.head !== expectedHead || !committed.rows.every((row) => DICTIONARY_ROW.test(row))) {
     console.error("build_lexicon: lexicon.tsv is stale — run node scripts/build_lexicon.mjs");
     process.exit(1);
   }
