@@ -5,7 +5,7 @@
  * tested via `node --test --experimental-strip-types`). `typebox`,
  * `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai` are provided by
  * the pi runtime (loaded via jiti); the guard's own runtime dependencies are
- * the pinned npm packages in package.json (cosmiconfig, pino, chalk, opossum).
+ * listed in package.json.
  *
  * Hard rules honored here:
  * - no background processes/sockets/timers from the factory (deferred to
@@ -24,12 +24,13 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { DEFAULT_CONFIG, type GuardConfig } from "./lib/defaults.ts";
 import { loadConfig } from "./lib/config.ts";
 import { matchRisk, normalizeCommand } from "./lib/fingerprint.ts";
-import { appendJsonlLocked, defaultState, ensureStore, eventsPath, fileStamp, loadState, readJsonl, readTextIfExists, saveState, sessionState, storeDir, type SessionState, verifyRunsPath, withStoreLock } from "./lib/store.ts";
+import { appendJsonlLocked, defaultState, ensureStore, eventsPath, ledgerStamp, loadState, readJsonl, projectTextSnapshot, saveState, sessionState, storeDir, type SessionState, TASK_FILES_MAX, verifyRunsPath, withStoreLock } from "./lib/store.ts";
 import {
   addConstraintWithStatus,
   contractLines,
   loadContract,
   personalConstraintCount,
+  ProtectedConstraintError,
   removeConstraint,
   TEXT_CAP as CONTRACT_TEXT_CAP,
 } from "./lib/contract.ts";
@@ -45,16 +46,13 @@ import {
   type JournalType,
   readJournal,
   READ_LIMIT_DEFAULT,
-  recentAgentEntries,
   recentJournal,
   renderIntent,
   renderJournal,
-  sanitizeTags,
   tagsWithRequired,
-  trustedEntries,
 } from "./lib/journal.ts";
 import { boundedDiffStat, changedSpan, formatDiffStat } from "./lib/diffstat.ts";
-import { toolCallEvent, toolResultEvent, bashExitFromResult, type EventRecord } from "./lib/events.ts";
+import { toolCallEvent, toolResultEvent, bashExitFromResult, boundOutTail, type EventRecord } from "./lib/events.ts";
 import {
   failedAttemptsFromLedgers,
   loopBlockReason,
@@ -63,9 +61,8 @@ import {
   shouldBlockLoop,
   type LoopInfo,
 } from "./lib/loops.ts";
-import { composeBriefFromStore } from "./lib/brief_source.ts";
+import { composeBriefFromStore, runSessionChecks } from "./lib/brief_source.ts";
 import {
-  buildBrief,
   sha1Hex,
   contractOverflow,
   BRIEF_MAX_CONTRACT_LINES,
@@ -99,12 +96,10 @@ import {
   renderLoops,
   renderPreflight,
 } from "./lib/report.ts";
-import { LIMIT_DEFAULT as RECALL_LIMIT_DEFAULT, type RecallType, renderRecall, searchStore, trustedRecallPool } from "./lib/recall.ts";
+import { LIMIT_DEFAULT as RECALL_LIMIT_DEFAULT, type RecallType, renderRecall, searchStore } from "./lib/recall.ts";
 
 const WIDGET_ID = "protect-context";
 const BRIEF_CUSTOM_TYPE = "guard-brief";
-/** Upper clamp for guard_verify timeouts (keep in sync with verify.TIMEOUT_MAX_S). */
-const MAX_VERIFY_TIMEOUT_S = 900;
 /** A prompt shorter than this is a follow-up ("continue", "go on"), not a task
  *  statement — capturing it would erase the real request. */
 const TASK_MIN_CAPTURE_CHARS = 20;
@@ -124,23 +119,23 @@ export default function (pi: ExtensionAPI) {
     notify_watermarks: { ctx_pct: 0, diff_lines: 0, diff_files: 0 },
   };
   /**
- * Reuse key for a non-bash tool call: the first path/pattern-ish argument, so
- * recall can answer "where did I read this before" instead of re-deriving it.
- */
-function reuseKeyOf(args: unknown): string | null {
-  if (!args || typeof args !== "object") return null;
-  const record = args as Record<string, unknown>;
-  for (const key of ["path", "filePath", "file", "pattern", "query", "cmd", "command"]) {
-    const value = record[key];
-    if (typeof value === "string" && value.trim() !== "") return normalizeCommand(value);
+   * Reuse key for a non-bash tool call: the first path/pattern-ish argument, so
+   * recall can answer "where did I read this before" instead of re-deriving it.
+   */
+  function reuseKeyOf(args: unknown): string | null {
+    if (!args || typeof args !== "object") return null;
+    const record = args as Record<string, unknown>;
+    for (const key of ["path", "filePath", "file", "pattern", "query", "cmd", "command"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim() !== "") return value;
+    }
+    return null;
   }
-  return null;
-}
 
-const startTimes = new Map<
-  string,
-  { start: number; tool: string; cmd: string | null; before: string | null }
->();
+  const startTimes = new Map<
+    string,
+    { start: number; tool: string; cmd: string | null; before: string | null }
+  >();
 
   let lastDiff = { lines: 0, files: 0, available: false, lowerBound: false };
   let lastCtxPct: number | null = null;
@@ -151,6 +146,7 @@ const startTimes = new Map<
   // handler is an O(1) no-op; inside it the block is rebuilt per request, so a
   // note written after the compaction is included.
   let pendingReinject = false;
+  let checkResults = new Map<string, string>();
 
   // In-memory guardrail state (goal #12: O(1) hot paths — the event handlers
   // and widget never re-parse the JSONL files; disk reads happen once per
@@ -169,13 +165,6 @@ const startTimes = new Map<
   // Blocked tool calls: pi still emits tool_execution_end for them (with the
   // block reason as the "result") — those end events must NOT be recorded as
   // failed tool results, or loop streaks inflate on every blocked attempt.
-  /** Upper bound on the per-task file list: enough to describe the change,
-   *  small enough that the anchor stays readable. */
-  const TASK_FILES_MAX = 40;
-
-  /** Tag marking a journal row as the owner's own words for one turn. Shared
-   *  with the reader (journal.ts) so writer and intent view cannot drift. */
-
   const blockedToolCallIds = new Set<string>();
   // Orientation digest (goal #4): one scan per session, injected from
   // before_agent_start when its digest changes.
@@ -212,6 +201,31 @@ const startTimes = new Map<
     }
   }
 
+  /** A Pi session holds a long-lived snapshot. Merge just its own changes
+   * into the latest state under the same lease as CLI and journal writers. */
+  function persistSession(cwd: string, change: "start" | "prompt" | "owner" | "files" | "progress" = "progress"): void {
+    if (!session.id) return;
+    withStoreLock(storeDir(cwd), () => {
+      const latest = loadState(cwd) ?? defaultState(session.id, session.gitHead);
+      if (change === "start" || !latest.current_session.id) latest.current_session = state.current_session;
+      view.updated = new Date().toISOString();
+      latest.sessions[session.id] = view;
+      for (const key of ["orient_sha1", "ctx_zero_notified", "diff_hard_zero_notified",
+        "diff_warn_zero_notified", "diff_files_zero_notified"]) {
+        if (state.counters[key] === undefined) delete latest.counters[key];
+        else latest.counters[key] = state.counters[key];
+      }
+      if (change === "owner" || (change === "prompt" && latest.task?.source !== "owner")) {
+        latest.task = state.task;
+      } else if (change === "files" && latest.task && state.task &&
+        latest.task.ts === state.task.ts && latest.task.session === state.task.session) {
+        latest.task.files = [...new Set([...(latest.task.files ?? []), ...(state.task.files ?? [])])].slice(0, TASK_FILES_MAX);
+      }
+      saveState(cwd, latest);
+      state = latest;
+    });
+  }
+
   function safeSessionId(ctx: ExtensionContext): string {
     try {
       const id = ctx.sessionManager.getSessionId();
@@ -222,33 +236,44 @@ const startTimes = new Map<
     return `pc-${Math.random().toString(36).slice(2, 10)}`;
   }
 
-  async function runGit(_ctx: ExtensionContext, args: string[]): Promise<string | null> {
+  async function runGit(ctx: ExtensionContext, args: string[]): Promise<string | null> {
     try {
-      const res = await pi.exec("git", args, { timeout: 5000 });
-      if (res.code !== 0) return null;
+      const res = await pi.exec("git", args, { cwd: ctx.cwd, timeout: 5000, maxBuffer: 16 * 1024 * 1024 });
+      if (res.code !== 0 || res.killed || res.truncated) return null;
       return res.stdout;
     } catch {
       return null;
     }
   }
 
-  /** Run a shell command string via sh (mirrors Python shell=True). The
-   *  timeout is clamped to [1, MAX_VERIFY_TIMEOUT_S] (keep in sync with
-   *  verify.TIMEOUT_MAX_S on the Python side) so a model-supplied value can
-   *  never wedge the session for hours. */
+  /** The caller clamps timeoutS. Record interrupted runs as failed evidence
+   * even when an older Pi host supplies a zero exit code. */
   async function shExec(
+    cwd: string,
     command: string,
     timeoutS: number,
     signal?: AbortSignal,
   ): Promise<{ exit: number; stdout: string; stderr: string; ms: number }> {
     const t0 = Date.now();
-    const res = await pi.exec("sh", ["-c", command], {
-      timeout: Math.min(MAX_VERIFY_TIMEOUT_S, Math.max(1, timeoutS)) * 1000,
-      signal,
-    });
-    const ms = Date.now() - t0;
-    const exit = res.killed && res.code === 0 ? 124 : res.code;
-    return { exit, stdout: res.stdout ?? "", stderr: res.stderr ?? "", ms };
+    try {
+      const res = await pi.exec("sh", ["-c", command], { cwd, timeout: timeoutS * 1000, signal });
+      let exit = res.code;
+      let stderr = res.stderr ?? "";
+      if (res.truncated) {
+        exit = res.code || 1;
+        stderr += "\n[guard_verify: output limit reached]";
+      } else if (res.killed) {
+        exit = signal?.aborted ? 130 : 124;
+        stderr += signal?.aborted ? "\n[guard_verify: cancelled]" : `\n[guard_verify: timeout after ${timeoutS}s]`;
+      }
+      return { exit, stdout: res.stdout ?? "", stderr, ms: Date.now() - t0 };
+    } catch (error) {
+      const cancelled = signal?.aborted;
+      return {
+        exit: cancelled ? 130 : 127, stdout: "", ms: Date.now() - t0,
+        stderr: cancelled ? "[guard_verify: cancelled]" : `[guard_verify: could not run command] ${error}`,
+      };
+    }
   }
 
   function readEvents(cwd: string): EventRecord[] {
@@ -256,7 +281,7 @@ const startTimes = new Map<
   }
 
   function loopLedgerStamp(cwd: string): string {
-    return `${fileStamp(eventsPath(cwd)) ?? "-"}|${fileStamp(verifyRunsPath(cwd)) ?? "-"}`;
+    return `${ledgerStamp(eventsPath(cwd)) ?? "-"}|${ledgerStamp(verifyRunsPath(cwd)) ?? "-"}`;
   }
 
   /** Replace the in-memory view while the shared store lock is held. */
@@ -363,16 +388,11 @@ const startTimes = new Map<
     };
   }
 
-  /** Incremental loop-state update for a finished bash call (O(1)). */
-  function recordLoopOutcome(cmd: string, ok: boolean, exit: number | null, tool: string): void {
-    noteLoopOutcome(loopState, cmd, ok, exit, tool);
-  }
-
   /** Evidence for the current session, memoized by the ledger's mtime+size
    *  stamp (judge fix #2): the hot brief/status path never re-filters the
    *  whole ledger per turn. */
   function sessionEvidence(cwd: string): { last: VerifyRun | null; count: number } {
-    const stamp = fileStamp(verifyRunsPath(cwd));
+    const stamp = ledgerStamp(verifyRunsPath(cwd));
     if (evidenceMemo && evidenceMemo.sessionId === session.id && evidenceMemo.stamp === stamp) {
       evidenceCount = evidenceMemo.count;
       return { last: evidenceMemo.last, count: evidenceMemo.count };
@@ -400,19 +420,21 @@ const startTimes = new Map<
   function textLengthOf(result: unknown): { outChars: number; text: string } {
     const content = (result as { content?: unknown } | undefined)?.content;
     let outChars = 0;
-    const parts: string[] = [];
+    let tail = "";
     if (Array.isArray(content)) {
       for (const item of content) {
         if (item && typeof item === "object" && (item as { type?: unknown }).type === "text") {
           const t = (item as { text?: unknown }).text;
           if (typeof t === "string") {
+            // Match Python's Unicode character counts without copying a large result.
             outChars += t.length;
-            parts.push(t);
+            for (const _ of t.matchAll(/[\u{10000}-\u{10ffff}]/gu)) outChars--;
+            tail = boundOutTail(tail ? tail + "\n" + boundOutTail(t) : t);
           }
         }
       }
     }
-    return { outChars, text: parts.join("\n") };
+    return { outChars, text: tail };
   }
 
   function renderWidgetNow(ctx: ExtensionContext): void {
@@ -529,7 +551,7 @@ const startTimes = new Map<
       return `${loopBlockReason(truncLine(fp, CMD_DISPLAY_MAX), failures)}\nNudge: not run, not recorded — change approach or gather new information first.`;
     }
 
-    const res = await shExec(command, timeoutS, signal);
+    const res = await shExec(ctx.cwd, command, timeoutS, signal);
     const run = withStoreLock(storeDir(ctx.cwd), () => {
       // A CLI/MCP writer may have appended while the command ran. Rebuild
       // before applying this outcome so its streak is neither lost nor
@@ -544,7 +566,7 @@ const startTimes = new Map<
         cmd: command.trim(),
         exit: res.exit,
         ok: res.exit === 0,
-        digest: digestOf(res.stdout, res.stderr),
+        digest: digestOf(res.stdout, res.stderr, res.exit === 0),
         ms: res.ms,
       };
       appendJsonlLocked(verifyRunsPath(ctx.cwd), r);
@@ -569,7 +591,7 @@ const startTimes = new Map<
         out_chars: Array.from(r.digest).length,
         exit: r.exit,
       });
-      recordLoopOutcome(fp, r.ok, r.exit, "guard_verify");
+      noteLoopOutcome(loopState, fp, r.ok, r.exit, "guard_verify", r.ts);
       loopLedgerMemo = loopLedgerStamp(ctx.cwd);
       return r;
     });
@@ -590,6 +612,13 @@ const startTimes = new Map<
       // files are preserved by loadConfig.
       cfg = loadConfig(ctx.cwd, true).config;
       session.id = safeSessionId(ctx);
+      checkResults.clear();
+      const trusted = process.env.PC_TRUSTED_CHECK_ROOT;
+      if (cfg.brief_checks && trusted && isAbsolute(trusted) && resolve(trusted) === resolve(ctx.cwd)) {
+        checkResults = await runSessionChecks(ctx.cwd, cfg, (cmd, timeout) =>
+          pi.exec("sh", ["-c", cmd], { cwd: ctx.cwd, timeout, maxBuffer: 1_048_576 }),
+        );
+      }
       const repoRoot = await runGit(ctx, ["rev-parse", "--show-toplevel"]);
       const head = await runGit(ctx, ["rev-parse", "--verify", "HEAD"]);
       loadContract(ctx.cwd); // seeds contract.json from DEFAULT_CONTRACT if missing
@@ -614,7 +643,7 @@ const startTimes = new Map<
         view.brief_digest = null;
       }
       state.current_session = { id: session.id, started: session.started, git_head: session.gitHead };
-      saveState(ctx.cwd, state);
+      persistSession(ctx.cwd, "start");
       // A null baseline inside a repository means the session began before a
       // first commit (or before repository creation). Keep using the empty
       // tree even if HEAD appears later, so commits cannot erase session diff.
@@ -655,7 +684,7 @@ const startTimes = new Map<
    *  assembly here is exactly the divergence that test exists to prevent. */
   function composeBrief(ctx: ExtensionContext): string {
     refreshLoopStateIfChanged(ctx.cwd);
-    return composeBriefFromStore(ctx.cwd, session.id, cfg);
+    return composeBriefFromStore(ctx.cwd, session.id, cfg, checkResults);
   }
 
   /** Full guard block (orientation + brief), forced past the digest gate. Only a
@@ -691,7 +720,7 @@ const startTimes = new Map<
       // A persisted block now exists for this conversation, so the mid-run
       // re-assertion below has nothing left to repair.
       pendingReinject = false;
-      saveState(ctx.cwd, state);
+      persistSession(ctx.cwd);
       return { message: { customType: BRIEF_CUSTOM_TYPE, content: parts.join("\n\n"), display: false } };
     }),
   );
@@ -756,7 +785,7 @@ const startTimes = new Map<
       const intents = detectIntent(text, true);
       try {
         const already = recentJournal(readJournal(ctx.cwd), 20).some(
-          (entry) => entry.text === captured,
+          (entry) => entry.text === captured && !hasAgentTag(entry.tags) && entry.tags?.includes(OWNER_PROMPT_TAG),
         );
         if (!already) {
           appendJournal(ctx.cwd, {
@@ -770,7 +799,7 @@ const startTimes = new Map<
         // Journaling is best-effort: a store that cannot be written must not
         // cost the session its task anchor below.
       }
-      const existing = state.task;
+      const existing = loadState(ctx.cwd)?.task;
       if (existing?.source === "owner" || existing?.text === captured) return undefined;
       state.task = {
         text: captured,
@@ -780,7 +809,7 @@ const startTimes = new Map<
       };
       // The brief changed: let this same turn re-inject it.
       view.brief_digest = null;
-      saveState(ctx.cwd, state);
+      persistSession(ctx.cwd, "prompt");
       return undefined;
     }),
   );
@@ -882,11 +911,7 @@ const startTimes = new Map<
       // real diff (size AND location) rather than guessing from the arguments.
       let before: string | null = null;
       if ((event.toolName === "edit" || event.toolName === "write") && cmd !== null) {
-        try {
-          before = readTextIfExists(resolve(ctx.cwd, cmd));
-        } catch {
-          before = null;
-        }
+        before = projectTextSnapshot(ctx.cwd, cmd);
       }
       startTimes.set(event.toolCallId, { start: Date.now(), tool: event.toolName, cmd, before });
     } catch {
@@ -955,9 +980,9 @@ const startTimes = new Map<
       let diffAt: string | null = null;
       if (meta?.before != null && meta.cmd !== null && (event.toolName === "edit" || event.toolName === "write")) {
         try {
-          const after = readTextIfExists(resolve(ctx.cwd, meta.cmd));
-          const span = changedSpan(meta.before, after);
-          if (span.startLine > 0) {
+          const after = projectTextSnapshot(ctx.cwd, meta.cmd);
+          const span = after === null ? null : changedSpan(meta.before, after);
+          if (after !== null && span && span.startLine > 0) {
             diffStat = formatDiffStat(boundedDiffStat(meta.before, after));
             diffLines = span.endLine > span.startLine ? `${span.startLine}-${span.endLine}` : String(span.startLine);
             diffAt = span.firstLine === "" ? null : span.firstLine;
@@ -969,35 +994,25 @@ const startTimes = new Map<
 
       withStoreLock(storeDir(ctx.cwd), () => {
         if (loopLedgerMemo !== loopLedgerStamp(ctx.cwd)) rebuildLoopStateUnlocked(ctx.cwd);
-        appendJsonlLocked(
-          eventsPath(ctx.cwd),
-          toolResultEvent(session.id, event.toolName, {
-            ok,
-            ms,
-            outChars,
-            cmd,
-            exit,
-            outTail: text,
-            diffStat,
-            diffLines,
-            diffAt,
-          }),
-        );
+        const result = toolResultEvent(session.id, event.toolName, {
+          ok, ms, outChars, cmd, exit, outTail: text, diffStat, diffLines, diffAt,
+        });
+        appendJsonlLocked(eventsPath(ctx.cwd), result);
         // Incremental streak update (shell runs only). The rebuild above first
         // incorporates external writers, then this result is applied once; a
         // non-shell reuse key never becomes a command streak.
         if (cmd !== null && ok !== null) {
-          recordLoopOutcome(cmd, ok, exit, event.toolName);
+          noteLoopOutcome(loopState, cmd, ok, exit, event.toolName, result.ts);
         }
         loopLedgerMemo = loopLedgerStamp(ctx.cwd);
         // Remember which files this task changed. The event stream proves an
         // edit happened, but it rotates away; the task anchor does not, so it
         // is what answers "which files did this task touch" months later.
-        if ((event.toolName === "edit" || event.toolName === "write") && state.task && meta?.cmd) {
+        if (ok && diffStat && state.task && meta?.cmd) {
           const files = state.task.files ?? [];
           if (!files.includes(meta.cmd) && files.length < TASK_FILES_MAX) {
             state.task.files = [...files, meta.cmd];
-            saveState(ctx.cwd, state);
+            persistSession(ctx.cwd, "files");
           }
         }
       });
@@ -1022,7 +1037,7 @@ const startTimes = new Map<
           if (contextDue) {
             view.notify_watermarks.ctx_pct = step;
             markZeroThreshold(cfg.ctx_warn_pct, "ctx_zero_notified");
-            saveState(ctx.cwd, state);
+            persistSession(ctx.cwd);
             if (ctx.hasUI) {
               ctx.ui.notify(
                 chalk.yellow(
@@ -1052,7 +1067,7 @@ const startTimes = new Map<
           if (thresholdDue(lines, cfg.diff_hard_lines, wm.diff_lines, "diff_hard_zero_notified")) {
             wm.diff_lines = Math.max(wm.diff_lines, cfg.diff_hard_lines);
             markZeroThreshold(cfg.diff_hard_lines, "diff_hard_zero_notified");
-            saveState(ctx.cwd, state);
+            persistSession(ctx.cwd);
             if (ctx.hasUI) {
               ctx.ui.notify(
                 chalk.red(
@@ -1065,7 +1080,7 @@ const startTimes = new Map<
         } else if (thresholdDue(lines, cfg.diff_warn_lines, wm.diff_lines, "diff_warn_zero_notified")) {
           wm.diff_lines = Math.max(wm.diff_lines, cfg.diff_warn_lines);
           markZeroThreshold(cfg.diff_warn_lines, "diff_warn_zero_notified");
-          saveState(ctx.cwd, state);
+          persistSession(ctx.cwd);
           if (ctx.hasUI) {
             ctx.ui.notify(
               chalk.yellow(
@@ -1078,7 +1093,7 @@ const startTimes = new Map<
         if (thresholdDue(files, cfg.diff_warn_files, wm.diff_files, "diff_files_zero_notified")) {
           wm.diff_files = Math.max(wm.diff_files, cfg.diff_warn_files);
           markZeroThreshold(cfg.diff_warn_files, "diff_files_zero_notified");
-          saveState(ctx.cwd, state);
+          persistSession(ctx.cwd);
           if (ctx.hasUI) {
             ctx.ui.notify(`guard: diff touched ${files} files (warn ${cfg.diff_warn_files}) — check scope.`, "warning");
           }
@@ -1099,7 +1114,7 @@ const startTimes = new Map<
       view.brief_digest = null;
       delete state.counters.orient_sha1;
       pendingReinject = true;
-      saveState(ctx.cwd, state);
+      persistSession(ctx.cwd);
       return undefined;
     }),
   );
@@ -1107,7 +1122,7 @@ const startTimes = new Map<
   pi.on("session_shutdown", async (_event, ctx) => {
     // Idempotent persistence; no UI during shutdown.
     try {
-      if (ctx?.cwd) saveState(ctx.cwd, state);
+      if (ctx?.cwd) persistSession(ctx.cwd);
     } catch {
       // best-effort
     }
@@ -1265,7 +1280,7 @@ const startTimes = new Map<
         const trimmed = (args ?? "").trim();
         let capped = false;
         if (trimmed === "") {
-          const current = state.task;
+          const current = loadState(ctx.cwd)?.task;
           if (ctx.hasUI) {
             ctx.ui.notify(
               current
@@ -1284,14 +1299,14 @@ const startTimes = new Map<
             if (ctx.hasUI) ctx.ui.notify("usage: /guard-task <text> | --clear", "warning");
             return undefined;
           }
-          state.task = { text, source: "owner", ts: new Date().toISOString() };
+          state.task = { text, source: "owner", ts: new Date().toISOString(), session: session.id };
           // Store and display share one cap: the brief can always show what was
           // stored, and the owner is told when the input was cut.
           capped = Array.from(trimmed).length > TASK_DISPLAY_MAX;
         }
         // The brief text changed: force the next prompt to re-inject it.
         view.brief_digest = null;
-        saveState(ctx.cwd, state);
+        persistSession(ctx.cwd, "owner");
         if (ctx.hasUI) {
           ctx.ui.notify(
             trimmed === "--clear"
@@ -1381,7 +1396,7 @@ const startTimes = new Map<
         Type.String({
           description:
             "Correction only: one-line shell command that proves the correction still holds. " +
-            "The brief runs it at session start (bounded, timed out) and labels HONORED / VIOLATED.",
+            "Stored as an unverified proposal for owner review. The brief never executes agent checks.",
         }),
       ),
     }),
@@ -1397,7 +1412,7 @@ const startTimes = new Map<
         content: [
           {
             type: "text",
-            text: `journal: ${entry.type} recorded${entry.tags.length > 0 ? ` [${entry.tags.join(",")}]` : ""}\nNudge: check corrections before similar work.`,
+            text: `journal: ${entry.type} recorded · ${entry.id}${entry.tags.length > 0 ? ` [${entry.tags.join(",")}]` : ""}\nNudge: check corrections before similar work.`,
           },
         ],
         details: {},
@@ -1544,6 +1559,7 @@ const startTimes = new Map<
         lastEvidence: ev.last ? { id: ev.last.id, label: outcomeLabel(ev.last) } : null,
         diffLines: diff.available ? diff.lines : null,
         diffFiles: diff.available ? diff.files : null,
+        diffScanLimited: diff.scanLimited,
         diffHardLines: cfg.diff_hard_lines,
       };
       const text = renderChecklist(checkContractSummary(params.summary, contract, facts), facts);
@@ -1589,9 +1605,8 @@ const startTimes = new Map<
       const runs = readVerifyRuns(ctx.cwd);
       const wanted = (params.evidence_id ?? "").trim();
       if (wanted) {
-        const match = /^ev-0*(\d+)$/i.exec(wanted);
-        const id = match ? `ev-${match[1].padStart(4, "0")}` : wanted;
-        const run = runs.find((r) => r.id === id);
+        const match = /^ev-([0-9]{1,16})$/i.exec(wanted);
+        const run = match ? runs.findLast((r) => Number(r.id.slice(3)) === Number(match[1])) : undefined;
         const text = run
           ? renderVerifyReport(run, ctx.cwd)
           : `evidence: no recorded run with id ${truncLine(wanted, 40)}\n` +
@@ -1656,7 +1671,7 @@ const startTimes = new Map<
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
       const diff = await gatherDiff(ctx);
-      const facts = await probePreflight(cfg.preflight_tools, (cmd, args, opts) => pi.exec(cmd, args, opts), {
+      const facts = await probePreflight(cfg.preflight_tools, (cmd, args, opts) => pi.exec(cmd, args, { ...opts, cwd: ctx.cwd, maxBuffer: 65_536 }), {
         gitRepo: diff.repo,
       });
       return { content: [{ type: "text", text: renderPreflight(facts) }], details: {} };
@@ -1695,7 +1710,7 @@ const startTimes = new Map<
     description:
       "Read or change the project contract (the constraints re-injected into the brief). action defaults to list; " +
       "add takes text, remove takes an id. A model-called write lands in the project layer only — the personal " +
-      "layer is owner-only (/guard-contract --global).",
+      "layer is owner-only (/guard-contract --global). Only agent-authored project constraints can be removed.",
     promptSnippet: "Read the contract the agent is held to",
     promptGuidelines: [
       "Use guard_contract list to read the constraints before claiming compliance.",
@@ -1705,11 +1720,12 @@ const startTimes = new Map<
       action: Type.Optional(
         Type.Unsafe<"list" | "add" | "remove">({ type: "string", enum: ["list", "add", "remove"] }),
       ),
-      text: Type.Optional(Type.String({ description: "Constraint text (add) or constraint id (remove)" })),
+      text: Type.Optional(Type.String({ description: "Constraint text (add) or legacy constraint id (remove)" })),
+      id: Type.Optional(Type.String({ description: "Agent-authored project constraint id to remove" })),
     }),
     execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const action = params.action ?? "list";
-      const value = (params.text ?? "").trim();
+      const value = ((action === "remove" ? params.id : undefined) ?? params.text ?? "").trim();
       if (action === "add") {
         const text =
           value === ""
@@ -1728,7 +1744,15 @@ const startTimes = new Map<
         return Promise.resolve({ content: [{ type: "text", text }], details: {} });
       }
       if (action === "remove") {
-        const removed = value !== "" && removeConstraint(ctx.cwd, value, "project");
+        let removed = false;
+        try {
+          removed = value !== "" && removeConstraint(ctx.cwd, value, "project", "agent");
+        } catch (err) {
+          if (!(err instanceof ProtectedConstraintError)) throw err;
+          const text = `contract: model-driven removal of ${truncLine(value, 40)} is refused\n` +
+            "Nudge: only the owner can remove seed or owner constraints using /guard-contract.";
+          return Promise.resolve({ content: [{ type: "text", text }], details: {} });
+        }
         const text = removed
           ? `contract: removed ${truncLine(value, 40)}\nNudge: the contract re-injects on your next prompt.`
           : `contract: no project constraint '${truncLine(value, 40)}'\n` +
@@ -1762,7 +1786,7 @@ const startTimes = new Map<
     }),
     execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       // Same assembler the injected brief uses: one store, one text.
-      const raw = composeBriefFromStore(ctx.cwd, session.id, cfg);
+      const raw = composeBriefFromStore(ctx.cwd, session.id, cfg, checkResults);
       const limit = typeof params.limit === "number" && Number.isFinite(params.limit)
         ? Math.max(1, Math.trunc(params.limit))
         : 20;

@@ -404,16 +404,6 @@ export function appendJsonlLocked(file: string, record: unknown): void {
   appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
-/** Existing file text, or "" when it is absent or unreadable. Used to size a
- *  write against what it replaced; never throws. */
-export function readTextIfExists(file: string): string {
-  try {
-    return readFileSync(file, "utf8");
-  } catch {
-    return "";
-  }
-}
-
 /** Only capture readable, small project text. Missing files start empty.
  * A skipped snapshot returns null, never a fictitious full-file change. */
 export function projectTextSnapshot(cwd: string, name: string): string | null {

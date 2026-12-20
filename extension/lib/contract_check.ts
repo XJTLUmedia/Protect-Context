@@ -11,6 +11,7 @@
  */
 
 import type { Contract } from "./defaults.ts";
+import { normalizeOneLine } from "./text.ts";
 
 /**
  * Keyword coverage per constraint id (lowercased substring matching against
@@ -38,6 +39,8 @@ export interface CheckFacts {
   /** Working-tree change size, or null when Git scope is unavailable. */
   diffLines: number | null;
   diffFiles: number | null;
+  /** Bounded scans report a lower bound, which cannot prove the diff fits. */
+  diffScanLimited?: boolean;
   /** Configured 400-line-style stop-and-split threshold. */
   diffHardLines: number;
 }
@@ -56,20 +59,20 @@ const EVIDENCE_ID = "02-evidence-before-success";
 const DIFF_ID = "08-keep-diffs-reviewable";
 
 function compactIds(items: ChecklistItem[]): string {
-  const ids = items.slice(0, CHECKLIST_IDS_MAX).map((item) => String(item.id).slice(0, 2));
+  const ids = items.slice(0, CHECKLIST_IDS_MAX).map((item) => normalizeOneLine(item.id, 2));
   const omitted = items.length - ids.length;
   return `${ids.length > 0 ? ids.join(" ") : "(none)"}${omitted > 0 ? ` +${omitted} more` : ""}`;
 }
 
 function keywordItem(id: string, hay: string): ChecklistItem {
-  const keywords = CONSTRAINT_KEYWORDS[id] ?? [];
+  const keywords = Object.hasOwn(CONSTRAINT_KEYWORDS, id) ? CONSTRAINT_KEYWORDS[id] : [];
   return { id, addressed: keywords.some((k) => hay.includes(k)), basis: "keyword" };
 }
 
 /** True when the summary cites an evidence id (contract 02 says "cite"). */
 function citesEvidence(hay: string, facts: CheckFacts): boolean {
   const id = facts.lastEvidence?.id.toLowerCase() ?? "";
-  return hay.includes("ev-") || (id !== "" && hay.includes(id));
+  return hay.match(/\bev-[0-9]+\b/g)?.includes(id) ?? false;
 }
 
 /** Mark each constraint addressed/unclear from the facts and the summary.
@@ -89,8 +92,9 @@ export function checkContractSummary(
       const verified = facts.lastEvidence?.label === "ok";
       return { id: c.id, addressed: verified && citesEvidence(hay, facts), basis: "evidence" };
     }
-    if (facts && c.id === DIFF_ID && facts.diffLines !== null) {
-      return { id: c.id, addressed: facts.diffLines <= facts.diffHardLines, basis: "diff" };
+    if (facts && c.id === DIFF_ID) {
+      const addressed = facts.diffLines !== null && !facts.diffScanLimited && facts.diffLines < facts.diffHardLines;
+      return { id: c.id, addressed, basis: "diff" };
     }
     return keywordItem(c.id, hay);
   });
@@ -105,8 +109,9 @@ function factLine(items: ChecklistItem[], facts: CheckFacts): string {
       ? "diff (unavailable)"
       : `diff ${facts.diffFiles ?? "?"} files ${facts.diffLines} lines (hard ${facts.diffHardLines})`,
   );
-  const keyword = items.filter((i) => i.basis === "keyword").map((i) => String(i.id).slice(0, 2));
-  parts.push(`self-report: ${keyword.length > 0 ? keyword.join(" ") : "(none)"}`);
+  if (facts.diffScanLimited) parts.push("lower bound only");
+  const keyword = items.filter((i) => i.basis === "keyword");
+  parts.push(`self-report: ${compactIds(keyword)}`);
   return `basis: ${parts.join(" · ")}`;
 }
 
@@ -120,6 +125,11 @@ export function renderChecklist(items: ChecklistItem[], facts?: CheckFacts): str
   lines.push(`unclear: ${compactIds(unclear)}`);
   if (facts) {
     lines.push(factLine(items, facts));
+    if (unclear.some((item) => item.id === DIFF_ID)) {
+      lines.push(facts.diffLines === null || facts.diffScanLimited
+        ? "08 unclear: inspect the full diff before claiming it fits the budget."
+        : "08 unclear: the diff reached the hard limit. Split the change.");
+    }
     const failed = facts.lastEvidence && facts.lastEvidence.label !== "ok";
     if (unclear.some((i) => i.id === EVIDENCE_ID)) {
       lines.push(

@@ -196,7 +196,7 @@ export type ProbeExec = (
   command: string,
   args: string[],
   options?: { timeout?: number },
-) => Promise<{ code: number; killed?: boolean; stdout?: string }>;
+) => Promise<{ code: number; killed?: boolean; truncated?: boolean; stdout?: string; stderr?: string }>;
 
 /** `git version 2.43.0` → `2.43.0`; anything else is truncated as-is. */
 /** `git version 2.43.0` → `2.43.0`; `pip 24.0 from /x (python 3.12)` → `24.0`.
@@ -234,14 +234,21 @@ export async function probePreflight(
   const deadline = now() + (opts.deadlineMs ?? PROBE_DEADLINE_MS);
   const bounded = tools.slice(0, PREFLIGHT_TOOLS_MAX);
   const probes: ToolProbe[] = [];
-  for (const tool of bounded) {
-    if (now() >= deadline) {
+  for (const raw of bounded) {
+    const tool = normalizeOneLine(raw, 120);
+    const remaining = deadline - now();
+    // Only accept bare PATH names from configuration.
+    if (tool !== raw || !/^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$/.test(tool)) {
+      probes.push({ tool: tool || "(invalid name)", present: false, version: null, incomplete: true });
+      continue;
+    }
+    if (remaining <= 0) {
       probes.push({ tool, present: true, version: null, incomplete: true });
       continue;
     }
-    let res: { code: number; killed?: boolean; stdout?: string } | null = null;
+    let res: Awaited<ReturnType<ProbeExec>> | null = null;
     try {
-      res = await exec(tool, ["--version"], { timeout: PROBE_TIMEOUT_MS });
+      res = await exec(tool, ["--version"], { timeout: Math.min(PROBE_TIMEOUT_MS, remaining) });
     } catch {
       res = null;
     }
@@ -249,14 +256,14 @@ export async function probePreflight(
       probes.push({ tool, present: false, version: null, incomplete: false });
       continue;
     }
-    const incomplete = Boolean(res.killed) || res.code !== 0;
-    const version = incomplete ? null : compactVersion(tool, res.stdout ?? "");
+    const incomplete = Boolean(res.killed || res.truncated) || res.code !== 0;
+    const version = incomplete ? null : compactVersion(tool, res.stdout?.trim() || res.stderr || "");
     probes.push({ tool, present: true, version, incomplete: incomplete || version === null });
   }
   return {
     gitRepo: opts.gitRepo,
     tools: probes,
-    missing: probes.filter((p) => !p.present).map((p) => p.tool),
+    missing: probes.filter((p) => !p.present && !p.incomplete).map((p) => p.tool),
     omitted: Math.max(0, tools.length - bounded.length),
   };
 }
@@ -267,7 +274,7 @@ export function renderPreflight(facts: PreflightFacts): string {
   if (present.length > 0) {
     lines.push(present.map((t) => `${t.tool} ${t.version ?? "(version unavailable)"}`).join(" · "));
   }
-  const issues = present.filter((t) => t.incomplete).map((t) => t.tool);
+  const issues = facts.tools.filter((t) => t.incomplete).map((t) => t.tool);
   if (issues.length > 0) {
     const visible = issues.slice(0, 5);
     const suffix = issues.length > visible.length ? ` (+${issues.length - visible.length} more)` : "";

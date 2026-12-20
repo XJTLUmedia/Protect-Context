@@ -33,8 +33,9 @@ export interface EventRecord {
 export const OUT_TAIL_CAP = 400;
 
 export function boundOutTail(text: string, cap: number = OUT_TAIL_CAP): string {
-  const chars = Array.from(text);
-  return chars.length <= cap ? text : chars.slice(-cap).join("");
+  if (cap <= 0) return "";
+  if (text.length <= cap) return text;
+  return Array.from(text.slice(-2 * cap)).slice(-cap).join("");
 }
 
 function nowIso(): string {
