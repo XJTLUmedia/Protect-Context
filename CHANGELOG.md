@@ -7,6 +7,8 @@
 - Preserve journal IDs, pinned lessons and per-session state across writers.
   Align project retention and failed-run digests across Python and Pi.
 - Repair Typer argument handling and make `pc` read rotated ledgers.
+- Install the standalone `pc` CLI without downloading a second copy of Pi.
+  The extension uses the modules provided by its host.
 - Reduce runtime dependencies, validate release tooling and check the
   publisher archive checksum before use.
 
