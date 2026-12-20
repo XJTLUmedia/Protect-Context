@@ -15,6 +15,7 @@ import subprocess
 from rich.console import Console
 
 from . import (
+    __version__,
     brief,
     budget,
     contract,
@@ -53,18 +54,20 @@ def _tags(raw: str) -> list[str]:
 def cmd_init(args: argparse.Namespace) -> int:
     store.ensure()
     cons = contract.load()  # seeds contract.json on first use
-    st = store.load_state()
+    head = diffscope.git_head()
     sid = store.session_id()
-    session_entry = store.session_state(st, sid)
-    if not session_entry.get("started"):
-        session_entry["started"] = store.now_ts()
-    session_entry["git_head"] = diffscope.git_head()
-    st["current_session"] = {
-        "id": sid,
-        "started": session_entry["started"],
-        "git_head": session_entry["git_head"],
-    }
-    store.save_state(st)
+    with store.store_lock():
+        st = store.load_state()
+        session_entry = store.session_state(st, sid)
+        if not session_entry.get("started"):
+            session_entry["started"] = store.now_ts()
+            session_entry["git_head"] = head
+        st["current_session"] = {
+            "id": sid,
+            "started": session_entry["started"],
+            "git_head": session_entry["git_head"],
+        }
+        store.save_state(st)
     _emit(f"PC store ready · {store.guard_dir()}")
     _emit(
         f"config {len(store.load_config())} keys · contract {len(cons)} constraints · "
@@ -93,7 +96,6 @@ def _join_verify_command(parts: list[str]) -> str:
     ``verify pytest -q`` and ``verify echo "hello world"`` work. ``--timeout``
     must come before the command: argparse stops at the remainder.
     """
-    parts = [part for part in parts if part != ""]
     if parts and parts[0] == "--":
         # argparse's REMAINDER keeps an explicit separator, so
         # ``verify -- npm run check`` used to run the literal string
@@ -106,7 +108,7 @@ def _join_verify_command(parts: list[str]) -> str:
         return parts[0]
     if os.name == "nt":
         return subprocess.list2cmdline(parts)
-    return " ".join(shlex.quote(part) for part in parts)
+    return shlex.join(parts)
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -223,7 +225,10 @@ def cmd_contract(args: argparse.Namespace) -> int:
 
 def cmd_note(args: argparse.Namespace) -> int:
     try:
-        entry = journal.add(args.type, args.text, _tags(args.tags), getattr(args, "check", ""))
+        check = getattr(args, "check", "")
+        if check and not journal.valid_check(check):
+            raise ValueError(f"--check must be one printable command of at most {journal.CHECK_CAP} characters")
+        entry = journal.add(args.type, args.text, _tags(args.tags), check)
     except ValueError as e:
         _emit(f"PC error: {e}")
         _emit(NUDGE_ERROR)
@@ -246,7 +251,7 @@ def cmd_intent(args: argparse.Namespace) -> int:
 
 def cmd_brief(args: argparse.Namespace) -> int:
     """The same brief the pi extension injects, built from the same store."""
-    _emit(brief.render(brief.compose_brief(), args.limit))
+    _emit(brief.render(brief.compose_brief(run_checks=args.run_checks), args.limit))
     return 0
 
 
@@ -260,7 +265,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
             evidence_id=args.evidence_id,
             cmd=args.cmd,
         )
-    except ValueError as e:
+    except (TypeError, ValueError) as e:
         _emit(f"PC recall · error: {store.display_text(e, 200)}")
         _emit(NUDGE_ERROR)
         return 2
@@ -302,7 +307,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
 
 
 def cmd_budget(args: argparse.Namespace) -> int:
-    _emit(budget.render(budget.compute()))
+    _emit(budget.render(budget.compute(top=getattr(args, "limit", 5))))
     return 0
 
 
@@ -325,6 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="protect_context",
         description="protect-context guardrail CLI (advisory-first; no network, no LLM)",
     )
+    p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="verb", required=True)
 
     sp = sub.add_parser("init", help="create .agent-guard/ with default config + seed contract")
@@ -378,7 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--check",
         default="",
-        help="correction only: shell command that proves it still holds; the brief runs it",
+        help="owner correction command for review and explicit execution with brief --run-checks",
     )
     sp.set_defaults(func=cmd_note)
 
@@ -399,6 +405,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="the compact pre-agent brief, rendered from this project's store",
     )
     sp.add_argument("--limit", type=int, default=20)
+    sp.add_argument(
+        "--run-checks", action="store_true",
+        help="run stored owner correction commands with your privileges in a trusted project",
+    )
     sp.set_defaults(func=cmd_brief)
 
     sp = sub.add_parser(
@@ -433,6 +443,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_preflight)
 
     sp = sub.add_parser("budget", help="session tool-output budget")
+    sp.add_argument("--limit", type=int, default=5, help="top tools to display (0–5)")
     sp.set_defaults(func=cmd_budget)
 
     sp = sub.add_parser("orientation", help="bounded repo tree, languages, and conventions")
@@ -445,13 +456,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    return dispatch(build_parser().parse_args(argv))
+
+
+def dispatch(args: argparse.Namespace) -> int:
+    """Both CLI parsers report the same compact error and exit status."""
     try:
         return int(args.func(args))
     except KeyboardInterrupt:  # pragma: no cover
         _emit(NUDGE_ERROR)
         return 2
-    except Exception as e:  # CLI boundary: report compactly, never crash ugly
+    except Exception as e:  # noqa: BLE001 - keep the CLI boundary compact
         _emit(f"PC error: {store.display_text(e, 240) or 'operation failed'}")
         _emit(NUDGE_ERROR)
         return 2

@@ -5,7 +5,7 @@
       "args": ["-m", "protect_context", "mcp"],
       "cwd": ".",
       "env": { "PYTHONPATH": "src" },
-      "description": "protect-context guard tools from THIS checkout (14 tools). Not the published wheel: `uvx protect-context mcp` runs PyPI 3.3.1, an OLDER surface than this tree (13 tools, no guard_brief). Point users at uvx, never at uvx for testing unreleased work."
+      "description": "Run the 14 protect-context tools from this checkout and its local Python environment."
     }
   }
 }

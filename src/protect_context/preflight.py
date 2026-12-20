@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -40,17 +41,13 @@ def _probe(argv: list[str], timeout_s: float) -> tuple[int | None, str, bool]:
         return None, "", True
     with tempfile.TemporaryFile() as output:
         try:
-            if os.name == "posix":
-                process = subprocess.Popen(
-                    argv,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-            else:
-                process = subprocess.Popen(
-                    argv, stdout=output, stderr=subprocess.STDOUT
-                )
+            process = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                start_new_session=os.name == "posix",
+            )
         except OSError:
             return None, "", False
         timed_out = False
@@ -125,7 +122,11 @@ def run_preflight(cfg: dict | None = None) -> dict:
         if not isinstance(raw_tool, str):
             continue
         t = store.display_text(raw_tool, TOOL_NAME_MAX)
-        if not t:
+        # Only accept bare PATH names from configuration.
+        if raw_tool != t or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]*", t):
+            t = t or "(invalid name)"
+            tools.append({"tool": t, "present": False, "version": None, "invalid": True})
+            probe_issues.append(t)
             continue
         executable = shutil.which(t)
         present = executable is not None
@@ -136,7 +137,7 @@ def run_preflight(cfg: dict | None = None) -> dict:
             if incomplete:
                 probe_issues.append(t)
         tools.append({"tool": t, "present": present, "version": version})
-    missing = [t["tool"] for t in tools if not t["present"]]
+    missing = [t["tool"] for t in tools if not t["present"] and not t.get("invalid")]
     return {
         "tools": tools,
         "git_repo": git_repo,

@@ -1,32 +1,37 @@
-"""Typed front door for the guard CLI, built on typer.
-
-`typer` owns parsing, help text and shell completion; every command delegates to
-the same ``cli.cmd_*`` handler that the argparse entry point uses, so a verb has
-exactly one implementation. Exit codes are propagated unchanged, which keeps the
-two front doors behaviourally identical where the tests care.
-
-Run it with ``python -m protect_context.typer_cli <verb>`` or the
-``protect-context-typer`` console script.
-"""
+"""Typer entry point. Parsing delegates to Typer, dispatch to the common CLI."""
 
 from __future__ import annotations
 
 from argparse import Namespace
+from typing import Annotated
 
 import typer
 
-from . import cli, journal, recall, store
+from . import __version__, cli, journal, recall
 
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
-    help="protect-context guardrail CLI (typer front door; advisory-first, no network, no LLM)",
+    help="Local protect-context guardrails",
 )
 
 
 def _run(handler, **kwargs: object) -> None:
     """Call an argparse-shaped handler and turn its code into a typer exit."""
-    raise typer.Exit(code=int(handler(Namespace(func=handler, **kwargs))))
+    raise typer.Exit(code=cli.dispatch(Namespace(func=handler, **kwargs)))
+
+
+def _version(value: bool) -> None:
+    if value:
+        typer.echo(__version__)
+        raise typer.Exit()
+
+
+@app.callback()
+def options(
+    version: Annotated[bool, typer.Option("--version", callback=_version, is_eager=True)] = False,
+) -> None:
+    """Local guardrails for the current project."""
 
 
 @app.command()
@@ -41,12 +46,12 @@ def status() -> None:
     _run(cli.cmd_status)
 
 
-@app.command()
+@app.command(context_settings={"allow_interspersed_args": False, "ignore_unknown_options": True})
 def verify(
-    command: list[str] = typer.Argument(..., help="verification command and its arguments"),
-    timeout_s: int = typer.Option(60, "--timeout", help="seconds before the run is killed"),
+    command: Annotated[list[str], typer.Argument(help="command followed by its arguments")],
+    timeout_s: Annotated[int, typer.Option("--timeout", help="seconds, before the command")] = 180,
 ) -> None:
-    """run a command, record it as evidence, report trusted/untrusted"""
+    """Run a command and record its result as evidence."""
     _run(cli.cmd_verify, command=command, timeout_s=timeout_s)
 
 
@@ -64,21 +69,19 @@ def note(
     kind: str = typer.Argument(..., metavar="TYPE", help="decision|correction|risk|note"),
     text: str = typer.Argument(..., help="the journal entry"),
     tags: str = typer.Option("", "--tags", help="comma-separated tags"),
+    check: str = typer.Option("", "--check", help="one correction check for explicit execution"),
 ) -> None:
     """journal entry: decision|correction|risk|note TEXT"""
-    _run(cli.cmd_note, type=kind, text=text, tags=tags)
+    _run(cli.cmd_note, type=kind, text=text, tags=tags, check=check)
 
 
-@app.command()
+@app.command("journal")
 def journal_(
     limit: int = typer.Option(journal.READ_LIMIT_DEFAULT, "--limit"),
     kind: str | None = typer.Option(None, "--type"),
 ) -> None:
     """read recent journal entries"""
     _run(cli.cmd_journal, limit=limit, type=kind)
-
-
-app.command(name="journal")(journal_)
 
 
 @app.command()
@@ -88,18 +91,25 @@ def intent(limit: int = typer.Option(journal.READ_LIMIT_DEFAULT, "--limit")) -> 
 
 
 @app.command()
+def brief(
+    limit: int = typer.Option(20, "--limit"),
+    run_checks: bool = typer.Option(False, "--run-checks", help="execute reviewed owner checks in this project"),
+) -> None:
+    """Show the compact context brief."""
+    _run(cli.cmd_brief, limit=limit, run_checks=run_checks)
+
+
+@app.command("recall")
 def recall_(
-    query: str = typer.Argument("", help="keywords (AND); case-insensitive substring"),
+    query: str = typer.Argument("", help="search retained journal, events and evidence"),
     kind: str | None = typer.Option(None, "--type"),
-    tags: str = typer.Option("", "--tags"),
-    cmd: str = typer.Option("", "--cmd"),
+    tag: Annotated[list[str] | None, typer.Option("--tag", "--tags", help="repeatable or comma-separated")] = None,
+    cmd: str | None = typer.Option(None, "--cmd"),
+    evidence_id: str | None = typer.Option(None, "--evidence-id"),
     limit: int = typer.Option(recall.LIMIT_DEFAULT, "--limit"),
 ) -> None:
-    """search the retained journal and evidence window"""
-    _run(cli.cmd_recall, query=query, type=kind, tags=tags, cmd=cmd, limit=limit)
-
-
-app.command(name="recall")(recall_)
+    """Search local history."""
+    _run(cli.cmd_recall, query=query, type=kind, tag=tag, cmd=cmd, limit=limit, evidence_id=evidence_id)
 
 
 @app.command()
@@ -121,7 +131,7 @@ def preflight() -> None:
 
 
 @app.command()
-def budget(limit: int = typer.Option(5, "--limit")) -> None:
+def budget(limit: int = typer.Option(5, "--limit", help="top tools to display (0–5)")) -> None:
     """session tool-output budget"""
     _run(cli.cmd_budget, limit=limit)
 
@@ -138,21 +148,36 @@ def mcp() -> None:
     _run(cli.cmd_mcp)
 
 
-@app.command()
-def contract_(
-    action: str = typer.Argument(..., metavar="ACTION", help="list|add|remove"),
-    text: str = typer.Argument("", help="constraint text (add)"),
-    cid: str = typer.Argument("", metavar="ID", help="constraint id (remove)"),
+contract_app = typer.Typer(no_args_is_help=True, help="Manage project and personal constraints.")
+app.add_typer(contract_app, name="contract")
+
+
+@contract_app.command("list")
+def contract_list() -> None:
+    """Show all active constraints."""
+    _run(cli.cmd_contract, action="list")
+
+
+@contract_app.command("add")
+def contract_add(
+    text: str,
+    global_scope: bool = typer.Option(False, "--global", help="apply to every project"),
 ) -> None:
-    """manage this project's contract"""
-    _run(cli.cmd_contract, action=action, text=text, id=cid)
+    """Add an owner constraint."""
+    _run(cli.cmd_contract, action="add", text=text, global_scope=global_scope)
 
 
-app.command(name="contract")(contract_)
+@contract_app.command("remove")
+def contract_remove(
+    constraint_id: Annotated[str, typer.Argument(metavar="ID")],
+    global_scope: bool = typer.Option(False, "--global", help="remove from the personal layer"),
+) -> None:
+    """Remove a constraint by ID."""
+    _run(cli.cmd_contract, action="remove", id=constraint_id, global_scope=global_scope)
 
 
 if __name__ == "__main__":
     app()
 
 
-__all__ = ["app", "store"]
+__all__ = ["app"]

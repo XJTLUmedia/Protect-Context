@@ -198,7 +198,7 @@ def guard_evidence(
                 "Nudge: call guard_evidence without an id to list the recent window."
             )
         return verify.render_entry(entry)
-    runs, total = verify.recent_with_total(limit)
+    runs, total = verify.recent_with_total(limit, persist_cache=False)
     return verify.render_recent(runs, total)
 
 
@@ -229,7 +229,7 @@ def guard_contract(
             description=(
                 "Constraint id for action \"remove\", such as "
                 "13-write-tests-first. String. Required for remove; ignored "
-                "otherwise. Seed ids (source \"seed\") are refused."
+                "otherwise. Only project rows with source \"agent\" can be removed."
             )
         ),
     ] = None,
@@ -247,7 +247,7 @@ def guard_contract(
     creates `.agent-guard/` and, when `contract.json` is missing, writes the
     twelve seed constraints. `add` and `remove` rewrite the project
     `contract.json` only. This tool never writes the personal layer
-    (`--global` / `~/.config/protect-context`). Removing a seed constraint is
+    (`--global` / `~/.config/protect-context`). Removing a seed or owner constraint is
     refused; the owner removes those with the CLI or `/guard-contract`.
     """
     if action == "list":
@@ -280,12 +280,15 @@ def guard_contract(
             return "contract: 'remove' requires id\nNudge: run action=\"list\" to see current ids."
         safe_id = store.display_text(id, contract.RENDER_ID_MAX)
         try:
-            removed = contract.remove(id, allow_seed=False)
+            removed = contract.remove(id, agent_only=True)
         except contract.ContractIntegrityError as e:
             return f"contract: {e}\nNudge: repair or restore the contract file, then retry the mutation."
         except contract.SeedConstraintRemovalError:
             return (f"contract: {safe_id} is a seed constraint — model-driven removal is refused\n"
                     "Nudge: only the owner may remove it (CLI `contract remove ID` or /guard-contract remove).")
+        except contract.ProtectedConstraintError:
+            return (f"contract: model-driven removal of {safe_id} is refused\n"
+                    "Nudge: only the owner can remove an owner constraint with the CLI or /guard-contract.")
         if not removed:
             return (f"contract: no constraint with id {safe_id!r}\n"
                     "Nudge: run action=\"list\" to see current ids.")
@@ -310,7 +313,7 @@ def guard_note(
         Field(
             description=(
                 "The entry body. Required string. Blank or whitespace-only "
-                "text is rejected. Stored as one line, capped at 500 characters."
+                "text is rejected. Stored as one line, capped at 4000 characters."
             )
         ),
     ],
@@ -321,7 +324,7 @@ def guard_note(
                 "Optional tags. List of strings, default None (no caller tags). "
                 "Cleaned, de-duplicated, and capped at 8 tags of 40 characters. "
                 "The tag \"agent\" is always appended and cannot be crowded out. "
-                "Add \"lesson\" to make a precedent. On a correction, "
+                "Add \"lesson\" to retain the entry across rotations. On a correction, "
                 "\"satisfied\" or \"dissatisfied\" records the owner's reaction; "
                 "a one-edit typo of those two words is normalized."
             )
@@ -332,8 +335,8 @@ def guard_note(
         Field(
             description=(
                 "Correction only, optional. One-line shell command that proves "
-                "the correction still holds; the brief runs it at session start "
-                "and reports HONORED / VIOLATED / TIMEOUT. Rejected on any type "
+                "the correction still holds. The brief displays this proposal "
+                "as UNVERIFIED and never executes it. Rejected on any type "
                 "other than correction. Capped at 200 characters."
             )
         ),
@@ -348,9 +351,8 @@ def guard_note(
     `tags` is an optional list of strings, default None. The tag `agent` is
     always stored, so the entry stays unverified: it does not enter the trusted
     decisions or corrections the brief treats as owner input. Tag `lesson` to
-    make a precedent the brief can re-inject. `check` is optional and applies to
-    a correction only: it names the command that proves the rule still holds,
-    which the brief runs (bounded, timed out) and labels. It returns `logged <type> #N`,
+    retain the note across rotations. The optional correction-only check is
+    displayed for review and cannot authorize execution from a brief. It returns `logged <type> #N`,
     the stored tags, any normalization notes, and a Nudge. Side effects: appends
     one JSON line to `.agent-guard/journal.jsonl` and creates the store if
     needed. It does not change the contract or the evidence ledger.
@@ -459,9 +461,9 @@ def guard_brief(
     the same functions the extension uses (`protect_context.brief`), so the two
     runtimes cannot drift. It returns the brief as one newline-separated
     string. `limit` is an int, default 20. Side effects: none — it does not
-    create `.agent-guard/`, does not append, and does not change state.
+    create the store, run stored commands, append, or change state.
     """
-    return brief.render(brief.compose_brief(), limit)
+    return brief.render(brief.compose_brief(run_checks=False), limit)
 
 
 @mcp.tool(annotations=_READ_ONLY)
@@ -552,7 +554,7 @@ def guard_recall(
             evidence_id=evidence_id,
             cmd=cmd,
         )
-    except ValueError as e:
+    except (TypeError, ValueError) as e:
         return (
             f"PC recall · error: {store.display_text(e, 200)}\n"
             "Nudge: pass a valid type, evidence id, or integer limit."

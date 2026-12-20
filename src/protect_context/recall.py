@@ -1,6 +1,6 @@
 """Local recall over the retained journal and evidence window.
 
-Readers use ``store.read_jsonl``, so the live ledger plus up to three rotated
+Readers use ``store.read_jsonl``, so the live ledger plus up to six rotated
 segments are concatenated oldest-first — the same window every other reader
 sees (SPEC §2). Segments already dropped by rotation are not searched.
 
@@ -140,7 +140,7 @@ def bounded_limit(limit: object) -> int:
     truncated toward zero, matching the extension.
     """
     if isinstance(limit, bool) or not isinstance(limit, (int, float)):
-        raise ValueError("recall limit must be an integer")
+        raise TypeError("recall limit must be an integer")
     if isinstance(limit, float) and not math.isfinite(limit):
         raise ValueError("recall limit must be an integer")
     return max(0, min(math.trunc(limit), LIMIT_MAX))
@@ -150,7 +150,7 @@ def _blank_to_none(value: object) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise ValueError("recall filter must be a string")
+        raise TypeError("recall filter must be a string")
     text = value.strip()
     return text or None
 
@@ -180,7 +180,7 @@ def _keywords(query: object) -> list[str]:
     if query is None:
         return []
     if not isinstance(query, str):
-        raise ValueError("recall query must be a string")
+        raise TypeError("recall query must be a string")
     raw = store.display_text(query, QUERY_CAP).casefold()
     found: list[str] = []
     seen: set[str] = set()
@@ -220,12 +220,12 @@ def _requested_tags(tags: object) -> list[str]:
     elif isinstance(tags, (list, tuple)):
         items = list(tags)
     else:
-        raise ValueError("recall tags must be a list of strings")
+        raise TypeError("recall tags must be a list of strings")
     found: list[str] = []
     seen: set[str] = set()
     for item in items:
         if not isinstance(item, str):
-            raise ValueError("recall tags must be a list of strings")
+            raise TypeError("recall tags must be a list of strings")
         for part in item.split(","):
             key = _tag_key(part)
             if key and key not in seen:
@@ -631,8 +631,7 @@ def _group_hit(
     best = 0
     for alternate, alternate_stem in zip(alternates, alternate_stems, strict=True):
         candidate = _raw_hit(alternate, alternate_stem, None, row)
-        if candidate > best:
-            best = candidate
+        best = max(best, candidate)
     return best, best > 0
 
 
