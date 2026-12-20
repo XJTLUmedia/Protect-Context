@@ -16,7 +16,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from dotenv import find_dotenv, load_dotenv
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 USER_DIR_ENV = "PC_USER_DIR"
@@ -39,9 +38,8 @@ class _LayerEnv(BaseSettings):
 
 def user_dir() -> Path:
     """Personal layer directory: PC_USER_DIR, else $XDG_CONFIG_HOME, else ~/.config."""
-    # A project .env may set PC_USER_DIR; real environment variables always win
-    # (override=False), so a committed file can never hijack a shell setting.
-    load_dotenv(find_dotenv(usecwd=True), override=False)
+    # Personal preferences come from the host. Importing a project's .env
+    # here also changed the environment inherited by later verification runs.
     env = _LayerEnv()
     override = env.pc_user_dir.strip()
     if override:

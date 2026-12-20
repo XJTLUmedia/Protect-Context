@@ -5,6 +5,9 @@
 # was proved, so a clone starts from the same intent and the same evidence.
 # Only live lock artifacts are machine state, never intent.
 .agent-guard/*.lock
+.agent-guard/.lock.d/
+.agent-guard/.lock.d.*
+.agent-guard/*.tmp
 .venv/
 __pycache__/
 node_modules/
@@ -13,4 +16,4 @@ node_modules/
 dist/
 build/
 docs/issues
-.pypi-token/
+.pypi-token

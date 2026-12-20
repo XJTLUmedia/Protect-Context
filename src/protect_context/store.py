@@ -3,7 +3,7 @@ append/read, config load/merge, and session state (SPEC §2).
 
 All paths resolve against the current working directory at call time, so the
 CLI, MCP server and tests can each operate on their own root. The whole
-directory is runtime state and gitignored; defaults live in code (defaults.py)
+directory can be tracked by the project. Defaults live in code (defaults.py)
 on both the Python and TypeScript sides, pinned identical by tests.
 """
 
@@ -18,15 +18,18 @@ import os
 import shutil
 import socket
 import stat
+import tempfile
 import threading
 import time
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cachetools import LRUCache
+from pydantic import TypeAdapter
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
 try:
@@ -37,17 +40,13 @@ except ImportError:  # pragma: no cover — non-POSIX platforms
 from . import layers
 from .defaults import DEFAULT_CONFIG
 
-try:  # faster JSON on the hot ledger paths; stdlib stays the fallback.
-    import orjson as _orjson
-except ImportError:  # pragma: no cover - orjson is optional at runtime
-    _orjson = None
+# Reuse Pydantic's compiled JSON reader and reject non-object ledger rows.
+_ROW = TypeAdapter(dict[str, object])
 
 
-def _dumps_row(obj) -> str:
-    """Serialise one JSONL row compactly, preferring orjson when installed."""
-    if _orjson is not None:
-        return _orjson.dumps(obj).decode("utf-8")
-    return json.dumps(obj, ensure_ascii=False)
+def _dumps_row(obj: dict) -> str:
+    return _ROW.dump_json(obj).decode("utf-8")
+
 
 GUARD_DIR = ".agent-guard"
 
@@ -119,9 +118,29 @@ def lease_path() -> Path:
     return guard_dir() / ".lock.d"
 
 
+def _check_store_dir(directory: Path) -> None:
+    # The personal directory is an owner-configured location. The project
+    # directory, by contrast, can be supplied by a checkout.
+    if directory.name == GUARD_DIR and directory.is_symlink():
+        raise OSError(f"refusing a linked project store: {directory}")
+
+
+def _regular_store_file(path: Path) -> bool:
+    """Missing files are permitted. Never follow a linked or special target."""
+    _check_store_dir(path.parent)
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise OSError(f"refusing a linked or special store file: {path}")
+    return True
+
+
 def ensure() -> Path:
     """Create .agent-guard/ and seed config.json if missing. Idempotent."""
     d = guard_dir()
+    _check_store_dir(d)
     d.mkdir(parents=True, exist_ok=True)
     if not config_path().exists():
         # Recheck under the cross-runtime lease: an extension/Python peer may
@@ -176,28 +195,37 @@ def _replace_atomic(tmp: Path, path: Path) -> None:
     tmp.replace(path)
 
 
-def write_json(path: Path, data: object) -> None:
-    """Atomic-enough JSON write (unique tmp + replace). A per-write tmp name
-    keeps concurrent writers (threads/processes sharing the store) from
-    clobbering each other's tmp file mid-replace."""
+def _atomic_write(path: Path, chunks: Iterable[str]) -> None:
+    """Replace one file only after its entire new contents are on disk."""
+    _regular_store_file(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    tmp: Path | None = None
     try:
-        tmp.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False
+        ) as handle:
+            tmp = Path(handle.name)
+            handle.writelines(chunks)
+            handle.flush()
+            os.fsync(handle.fileno())
         _replace_atomic(tmp, path)
     finally:
-        if tmp.exists():
+        if tmp is not None:
             with suppress(OSError):
                 tmp.unlink()
+
+
+def write_json(path: Path, data: object) -> None:
+    _atomic_write(path, [json.dumps(data, indent=2, ensure_ascii=False) + "\n"])
 
 
 def read_json(path: Path):
     """Read JSON; return None on any error (missing or corrupt = best-effort)."""
     try:
+        if not _regular_store_file(path):
+            return None
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -563,6 +591,7 @@ def store_lock(
     its own directory so two projects never share the wrong lease.
     """
     directory = guard_dir() if directory is None else directory
+    _check_store_dir(directory)
     directory.mkdir(parents=True, exist_ok=True)
     # Resolve only the trusted parent. Resolving the leaf would follow a
     # hostile/pre-existing `.lock.d` symlink and could make stale recovery
@@ -599,23 +628,34 @@ def store_lock(
                 raise
 
 
+def _ledger_limits(path: Path) -> tuple[int, int]:
+    """Initialized project stores and standalone v1 JSONL exports."""
+    directory = path.parent
+    if directory.name == GUARD_DIR:
+        for name in ("config.json", "state.json", "contract.json"):
+            with suppress(OSError):
+                if _regular_store_file(directory / name):
+                    return LEDGER_MAX_BYTES, LEDGER_SEGMENTS
+    return min(LEDGER_MAX_BYTES, 1_048_576), min(LEDGER_SEGMENTS, 3)
+
+
 def ledger_files(path: Path) -> list[Path]:
     """Existing ledger files for ``path``, OLDEST first: rotated segments
     (highest index first) and the live file last."""
     files = []
-    for index in range(LEDGER_SEGMENTS, 0, -1):
-        candidate = path.with_name(f"{path.stem}.{index}{path.suffix}")
-        if candidate.exists():
-            files.append(candidate)
-    if path.exists():
-        files.append(path)
+    _, limit = _ledger_limits(path)
+    for index in range(limit, -1, -1):
+        candidate = path.with_name(f"{path.stem}.{index}{path.suffix}") if index else path
+        with suppress(OSError):
+            if _regular_store_file(candidate):
+                files.append(candidate)
     return files
 
 
 # Journal tags whose rows must outlive ledger rotation: a lesson is durable by
 # definition, but the journal rotates like any other ledger, so rotation would
-# eventually delete the oldest lessons. They are carried into the fresh live
-# file (deduped) instead.
+# eventually delete the oldest lessons. They are carried into the newest
+# retained file (deduped) before the last copy is overwritten.
 PINNED_TAGS = frozenset(("lesson",))
 
 
@@ -627,65 +667,56 @@ def _row_is_pinned(row: dict) -> bool:
 
 
 def _row_key(row: dict) -> tuple:
-    return (row.get("ts"), row.get("text"))
+    return (str(row.get("id")), str(row.get("ts")), str(row.get("text")))
 
 
-def _pinned_from_dropped_segment(path: Path) -> list[dict]:
-    """Pinned rows held by the segment rotation is about to overwrite.
-
-    Must run BEFORE the shift: the segment at the drop index is replaced in
-    place, so its old contents are gone afterwards.
-    """
-    if path.name != journal_path().name:
-        return []
-    dropped = path.with_name(f"{path.stem}.{max(1, LEDGER_SEGMENTS)}{path.suffix}")
-    if not dropped.exists():
-        return []
-    return [row for row in read_jsonl(dropped) if isinstance(row, dict) and _row_is_pinned(row)]
-
-
-def _carry_pinned_rows(path: Path, carried: list[dict]) -> None:
-    """Copy carried lessons into the fresh live file, once.
-
-    A lesson copied at one rotation is still present after the next, so rows
-    already surviving in another segment are skipped: each lesson is copied
-    when its original segment is dropped, not on every rotation.
-    """
+def _preserve_lessons(path: Path, dropped: Path) -> None:
+    """An I/O error must leave the original copy intact, before any renames."""
+    if path.name != journal_path().name or not dropped.exists():
+        return
+    carried = [row for row in read_segment(dropped) if _row_is_pinned(row)]
     if not carried:
         return
-    surviving = {_row_key(row) for row in read_jsonl(path) if isinstance(row, dict)}
-    fresh = [row for row in carried if _row_key(row) not in surviving]
-    if not fresh:
-        return
-    try:
-        with open(path, "a", encoding="utf-8") as handle:
-            for row in fresh:
+    surviving = {
+        _row_key(row)
+        for segment in ledger_files(path)
+        if segment != dropped
+        for row in read_segment(segment)
+        if _row_is_pinned(row)
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        for row in carried:
+            key = _row_key(row)
+            if key not in surviving:
                 handle.write(_dumps_row(row) + "\n")
-    except OSError:
-        # Best-effort: a lesson that cannot be carried must never break the
-        # append that triggered the rotation.
-        return
+                surviving.add(key)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
-def _rotate_ledger(path: Path) -> None:
-    """Shift segments down one slot (dropping the oldest) and start a fresh
-    live file. Must run under the store lease: callers hold it via append."""
-    carried = _pinned_from_dropped_segment(path)
-    for index in range(LEDGER_SEGMENTS - 1, 0, -1):
-        src = path.with_name(f"{path.stem}.{index}{path.suffix}")
-        if src.exists():
-            src.replace(path.with_name(f"{path.stem}.{index + 1}{path.suffix}"))
-    path.replace(path.with_name(f"{path.stem}.1{path.suffix}"))
-    _carry_pinned_rows(path, carried)
+def _rotate_ledger(path: Path, limit: int) -> None:
+    """Shift retained history under the lease, after preserving durable rows."""
+    segments = [path] + [
+        path.with_name(f"{path.stem}.{index}{path.suffix}")
+        for index in range(1, limit + 1)
+    ]
+    for segment in segments:
+        _regular_store_file(segment)
+    if segments[-2].exists():
+        _preserve_lessons(path, segments[-1])
+    for index in range(limit - 1, -1, -1):
+        if segments[index].exists():
+            segments[index].replace(segments[index + 1])
 
 
 def _maybe_rotate(path: Path) -> None:
     try:
-        too_big = path.exists() and path.stat().st_size >= LEDGER_MAX_BYTES
+        max_bytes, limit = _ledger_limits(path)
+        too_big = path.exists() and path.stat().st_size >= max_bytes
     except OSError:
         return
     if too_big:
-        _rotate_ledger(path)
+        _rotate_ledger(path, limit)
 
 
 def _isolate_torn_tail(path: Path) -> None:
@@ -712,12 +743,14 @@ def _isolate_torn_tail(path: Path) -> None:
 
 
 def _append_unlocked(path: Path, entry: dict) -> None:
+    payload = _dumps_row(entry) + "\n"
+    _regular_store_file(path)
     _isolate_torn_tail(path)
     _maybe_rotate(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(_dumps_row(entry) + "\n")
+        with path.open("a", encoding="utf-8") as f:
+            f.write(payload)
     except OSError as exc:
         # A ledger that cannot be appended is a real failure: surface the path
         # instead of silently losing the event.
@@ -728,6 +761,7 @@ def _open_lock(directory: Path | None = None):
     directory = guard_dir() if directory is None else directory
     directory.mkdir(parents=True, exist_ok=True)  # lock file lives here
     lock_file = directory / ".lock"
+    _regular_store_file(lock_file)
     try:
         return open(lock_file, "a+", encoding="utf-8")
     except OSError as exc:
@@ -738,25 +772,15 @@ def _open_lock(directory: Path | None = None):
 
 def append_jsonl(path: Path, entry: dict) -> dict:
     """Append one JSON line under the shared cross-runtime store lock."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with store_lock():
+    with store_lock(directory=path.parent):
         _append_unlocked(path, entry)
     return entry
 
 
 def rewrite_jsonl(path: Path, rows: list[dict]) -> None:
-    """Replace a ledger's base file with `rows`, atomically and under the lock.
-
-    Used for one-shot repairs (backfilling journal ids) that must not interleave
-    with a concurrent append. Rotated segments are untouched.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with store_lock():
-        tmp = path.with_name(path.name + ".rewrite.tmp")
-        with tmp.open("w", encoding="utf-8") as handle:
-            for row in rows:
-                handle.write(_dumps_row(row) + "\n")
-        _replace_atomic(tmp, path)
+    """Replace exactly one ledger segment atomically under the shared lease."""
+    with store_lock(directory=path.parent):
+        _atomic_write(path, (_dumps_row(row) + "\n" for row in rows))
 
 
 def locked_append(path: Path, factory: Callable[[], dict]) -> dict:
@@ -766,8 +790,7 @@ def locked_append(path: Path, factory: Callable[[], dict]) -> dict:
     under the same cross-runtime lease as the append, so concurrent writers
     can never read the same max id and emit duplicates. Returns the computed
     entry."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with store_lock():
+    with store_lock(directory=path.parent):
         entry = factory()
         _append_unlocked(path, entry)
     return entry
@@ -778,19 +801,20 @@ def locked_append(path: Path, factory: Callable[[], dict]) -> dict:
 # a bespoke invalidation hook — the same fileStamp idea the extension uses.
 # Bounded so a pathological ledger cannot pin memory: rows above the cap are
 # simply not cached. The lock only guards the dict, never a read.
-_READ_CACHE: dict[Path, tuple[tuple[tuple[str, int, int], ...], list[dict]]] = {}
+_LedgerStamp = tuple[tuple[str, int, int, int, int], ...]
+_READ_CACHE: LRUCache[Path, tuple[_LedgerStamp, list[dict]]] = LRUCache(maxsize=32)
 _READ_CACHE_MAX_ROWS = 50_000
 _READ_CACHE_LOCK = threading.Lock()
 
 
-def ledger_stamp(path: Path) -> tuple[tuple[str, int, int], ...]:
-    stamp: list[tuple[str, int, int]] = []
+def ledger_stamp(path: Path) -> _LedgerStamp:
+    stamp = []
     for segment in ledger_files(path):
         try:
-            st = segment.stat()
+            st = segment.lstat()
         except OSError:
             continue
-        stamp.append((segment.name, st.st_mtime_ns, st.st_size))
+        stamp.append((segment.name, st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns))
     return tuple(stamp)
 
 
@@ -808,10 +832,16 @@ def read_jsonl(path: Path) -> list[dict]:
         if cached is not None and cached[0] == stamp:
             return cached[1]
     rows = _parse_segments(path)
-    if len(rows) <= _READ_CACHE_MAX_ROWS:
+    if len(rows) <= _READ_CACHE_MAX_ROWS and sum(part[2] for part in stamp) <= 32 * 1024 * 1024:
         with _READ_CACHE_LOCK:
             _READ_CACHE[path] = (stamp, rows)
     return rows
+
+
+def read_segment(path: Path) -> list[dict]:
+    """Read just this segment for repair. Never rewrite an unreadable file."""
+    _regular_store_file(path)
+    return _parse_lines(path.read_text(encoding="utf-8"))
 
 
 def _parse_segments(path: Path) -> list[dict]:
@@ -823,16 +853,15 @@ def _parse_segments(path: Path) -> list[dict]:
 
 def _parse_lines(text: str) -> list[dict]:
     rows: list[dict] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+    # U+2028, U+2029 and NEL are legal inside JSON strings. splitlines()
+    # treated them as delimiters and silently lost valid records.
+    for line in text.split("\n"):
+        if not line.strip():
             continue
         try:
-            obj = _orjson.loads(line) if _orjson is not None else json.loads(line)
+            rows.append(_ROW.validate_json(line))
         except ValueError:
             continue
-        if isinstance(obj, dict):
-            rows.append(obj)
     return rows
 
 
@@ -853,7 +882,9 @@ def tail_jsonl(path: Path, count: int, *, max_bytes: int = 8_388_608) -> list[di
     if count <= 0:
         return []
     try:
-        size = path.stat().st_size
+        if not _regular_store_file(path):
+            return []
+        size = path.lstat().st_size
     except OSError:
         return []
     if size <= 0:
@@ -916,6 +947,10 @@ def _valid_config_value(key: str, val: object) -> bool:
             return val >= 1
         if key == "ctx_warn_pct":
             return 0 <= val <= 100
+        if key == "brief_check_max":
+            return 0 <= val <= 20
+        if key == "brief_check_timeout_s":
+            return 1 <= val <= 30
         if key == "brief_max_precedents":
             return 0 <= val <= 10
         return val >= 0
