@@ -71,7 +71,7 @@ async function* records(name) {
 const program = new Command()
   .name("pc")
   .description("Read the protect-context store (.agent-guard/) from Node")
-  .version("3.4.0");
+  .version("3.4.1");
 
 program
   .command("journal")

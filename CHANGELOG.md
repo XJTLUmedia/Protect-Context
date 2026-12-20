@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.4.1
 
 - Require owner opt-in before running stored correction checks. Keep agent
   proposals unverified and restrict tool-driven removal to agent rules.
