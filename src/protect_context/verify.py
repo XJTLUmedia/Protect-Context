@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import math
 import os
 import re
 import shlex
@@ -25,7 +24,7 @@ from typing import Protocol
 
 from . import journal, store
 
-DIGEST_MAX = 2000  # last ≤2000 chars of combined stdout+stderr (SPEC §2)
+DIGEST_MAX = 2000  # combined stdout+stderr, both ends on failure (SPEC §2)
 TIMEOUT_EXIT = 124  # GNU timeout convention for recorded timeouts
 TIMEOUT_MIN_S = 1
 TIMEOUT_MAX_S = 900  # upper clamp: no single guard_verify call can wedge a session
@@ -81,7 +80,8 @@ def _bounded_digest(text: str, ok: bool) -> str:
     if ok:
         return text[-DIGEST_MAX:]
     head = DIGEST_MAX // 3
-    return text[:head] + "\n[...]\n" + text[-(DIGEST_MAX - head - 6) :]
+    marker = "\n[...]\n"
+    return text[:head] + marker + text[-(DIGEST_MAX - head - len(marker)) :]
 
 
 def match_risk(command: str) -> str | None:
@@ -101,7 +101,7 @@ def strip_ansi(text: str) -> str:
 class _ShellShape:
     """Unquoted text plus whether a real pipe or ``||`` was seen."""
 
-    __slots__ = ("outside", "pipe", "or_op", "closed")
+    __slots__ = ("closed", "or_op", "outside", "pipe")
 
     def __init__(self, outside: str, pipe: bool, or_op: bool, closed: bool) -> None:
         self.outside = outside
@@ -209,9 +209,13 @@ def pipefail_rewrite(command: object) -> str:
     """
     if not isinstance(command, str) or "pipefail" in command:
         return ""
-    if not shell_shape(command).pipe:
+    if len(command) > 400 or not command.isprintable():
         return ""
-    return f"bash -o pipefail -c {shlex.quote(command)}"
+    shape = shell_shape(command)
+    if not shape.pipe or not shape.closed or shape.or_op or ";" in shape.outside or "&" in shape.outside:
+        return ""
+    rewrite = f"bash -o pipefail -c {shlex.quote(command)}"
+    return rewrite if len(rewrite) <= 440 else ""
 
 
 def loop_key(command: str) -> str:
@@ -233,18 +237,20 @@ def loop_key(command: str) -> str:
 def _loop_key_cached(command: str) -> str:
     """Pure worker for ``loop_key``: streaks re-key the same few commands."""
     fp = store.fingerprint(command)
-    while fp.endswith(";") and shell_shape(fp).closed:
-        fp = fp[:-1].rstrip()
-    outside = store.fingerprint(shell_shape(fp).outside)
-    stripped = _MASK_TAIL.sub("", outside).rstrip()
-    if stripped and stripped != outside:
-        return stripped
+    if fp.endswith(";") and shell_shape(fp).closed:
+        fp = fp.rstrip("; ")
+    # The scanner decides whether the suffix is outside quotes. Remove it
+    # from the original fingerprint so quoted arguments keep their identity.
+    if _masked_shape(shell_shape(fp)):
+        stripped = _MASK_TAIL.sub("", fp).rstrip()
+        if stripped:
+            return stripped
     return fp
 
 
 def outcome_label(entry: dict) -> str:
     """``ok``, ``FAIL``, or ``UNTRUSTED`` (exit 0 that does not prove the check)."""
-    if entry.get("ok") is not True:
+    if entry.get("ok") is not True or entry.get("exit", 0) != 0:
         return "FAIL"
     cmd = entry.get("cmd")
     if trust_issues(cmd if isinstance(cmd, str) else ""):
@@ -254,20 +260,21 @@ def outcome_label(entry: dict) -> str:
 
 def _next_id(runs: list[dict]) -> str:
     mx = 0
-    for r in runs:
-        rid = str(r.get("id", ""))
-        if rid.startswith("ev-"):
-            try:
-                mx = max(mx, int(rid[3:]))
-            except ValueError:
-                pass
+    for row in runs:
+        rid = row.get("id")
+        if isinstance(rid, str) and re.fullmatch(r"ev-[0-9]{1,16}", rid):
+            n = int(rid[3:])
+            if n <= 2**53 - 1:
+                mx = max(mx, n)
+    if mx == 2**53 - 1:
+        raise ValueError("evidence sequence exceeds the cross-runtime integer range")
     return f"ev-{mx + 1:04d}"
 
 
 def _clamp_timeout(timeout_s: int) -> int:
     try:
         t = int(timeout_s)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 180
     return max(TIMEOUT_MIN_S, min(TIMEOUT_MAX_S, t))
 
@@ -315,14 +322,19 @@ def _wait_for_exit(process: subprocess.Popen, timeout_s: float) -> tuple[bool, i
     return True, process.returncode
 
 
-def _tail_file_text(stream, max_chars: int = DIGEST_MAX) -> str:
-    """Decode at most the final ``max_chars`` from a binary temporary file."""
-    stream.flush()
+def _output_window(stream, ok: bool) -> str:
+    """Read only bounded ends of each stream, allowing for UTF-8 and color."""
     size = stream.seek(0, os.SEEK_END)
-    # A UTF-8 code point uses at most four bytes. The small overlap avoids
-    # beginning inside a multibyte sequence before the final character slice.
-    stream.seek(max(0, size - max_chars * 4 - 4))
-    return stream.read().decode("utf-8", errors="replace")[-max_chars:]
+    window = DIGEST_MAX * 8
+    if size <= 2 * window:
+        stream.seek(0)
+        return strip_ansi(stream.read(size).decode("utf-8", "replace"))
+    head = ""
+    if not ok:
+        stream.seek(0)
+        head = strip_ansi(stream.read(window).decode("utf-8", "replace")) + "\n[...]\n"
+    stream.seek(size - window)
+    return head + strip_ansi(stream.read(window).decode("utf-8", "replace"))
 
 
 def run_verify(command: str, timeout_s: int = 180) -> dict:
@@ -334,7 +346,7 @@ def run_verify(command: str, timeout_s: int = 180) -> dict:
     value cannot wedge the session. On POSIX, the child starts in its own
     process group and the whole group is killed on timeout. Other platforms
     use ``Popen.kill``. Output is redirected to temporary files and only the
-    bounded tail is read into memory.
+    bounded output windows are read into memory.
     """
     if not isinstance(command, str) or not command.strip():
         raise ValueError("verification command must not be blank")
@@ -365,15 +377,14 @@ def run_verify(command: str, timeout_s: int = 180) -> dict:
                 # runs verbatim with the caller's privileges. An evidence
                 # ledger, not a sandbox.
                 # pi-lens-ignore: python-command-injection
-                process = subprocess.Popen(command, shell=True, **popen_kwargs)  # noqa: S602
-            except OSError as exc:
+                process = subprocess.Popen(command, shell=True, **popen_kwargs)
+            except (OSError, ValueError) as exc:
                 spawn_error = f"{exc.__class__.__name__}: {exc}"
                 process = None
             if process is not None:
                 timed_out, returncode = _wait_for_exit(process, timeout_s)
-                combined = strip_ansi(
-                    _tail_file_text(out_file) + _tail_file_text(err_file)
-                )[-DIGEST_MAX:]
+                passed = not timed_out and returncode == 0
+                combined = _output_window(out_file, passed) + _output_window(err_file, passed)
                 if timed_out or returncode is None:
                     timed_out = True
                     exit_code = TIMEOUT_EXIT
@@ -396,10 +407,8 @@ def run_verify(command: str, timeout_s: int = 180) -> dict:
     risk = match_risk(command)
     if risk:
         # Advisory-first: risky verify commands are logged for the owner, never blocked.
-        try:
+        with contextlib.suppress(OSError, ValueError):
             journal.add("risk", f"guard_verify ran a command matching risk pattern '{risk}': {command}")
-        except Exception:  # journal is best-effort; never block the evidence write
-            pass
 
     def _make_entry() -> dict:
         # Id allocation happens inside the flock (store.locked_append) so two
@@ -417,14 +426,16 @@ def run_verify(command: str, timeout_s: int = 180) -> dict:
 
     # cwd is for the report the caller is holding. It is not part of the frozen
     # ledger schema, so it is attached after the append.
-    stamp_before = _stamp_json()
-    known_total = _cached_total(stamp_before)
-    recorded = store.locked_append(store.verify_path(), _make_entry)
-    _record_event(recorded)
-    if known_total is not None:
-        # This run is itself a valid row, so the sidecar can advance instead of
-        # going stale: the next process need not parse the ledger to count it.
-        _remember_total(known_total + 1)
+    with store.store_lock():
+        before = _stamp_json()
+        known_total = _cached_total(before)
+        recorded = store.locked_append(store.verify_path(), _make_entry)
+        if known_total is not None:
+            after = _stamp_json()
+            # A shift may evict a whole segment. Never carry its count forward.
+            if before and after and before[:-1] == after[:-1] and before[-1][0] == after[-1][0]:
+                _remember_total(known_total + 1, after)
+        _record_event(recorded)
     shown = dict(recorded)
     shown["cwd"] = cwd
     return shown
@@ -483,6 +494,12 @@ def _valid_row(row: dict) -> bool:
     required_strings = ("id", "ts", "session", "cmd", "digest")
     if not all(isinstance(row.get(key), str) for key in required_strings):
         return False
+    if (
+        not re.fullmatch(r"ev-[0-9]{1,16}", row["id"])
+        or int(row["id"][3:]) >= 2**53
+        or not row["cmd"].strip()
+    ):
+        return False
     if not isinstance(row.get("ok"), bool):
         return False
     exit_code = row.get("exit")
@@ -490,10 +507,12 @@ def _valid_row(row: dict) -> bool:
     return not (
         isinstance(exit_code, bool)
         or not isinstance(exit_code, (int, float))
-        or not math.isfinite(exit_code)
+        or not -(2**53) < exit_code < 2**53
+        or not float(exit_code).is_integer()
+        or row["ok"] != (exit_code == 0)
         or isinstance(ms, bool)
         or not isinstance(ms, (int, float))
-        or not math.isfinite(ms)
+        or not 0 <= ms < 2**53
     )
 
 
@@ -521,13 +540,13 @@ def _cached_total(stamp: list) -> int | None:
     return total
 
 
-def _remember_total(total: int) -> None:
+def _remember_total(total: int, stamp: list) -> None:
     # A read-only tool must never create the store: caching a count in a fresh
     # repo would violate the read-only annotation contract.
-    if not store.guard_dir().is_dir():
+    if not store.guard_dir().is_dir() or not stamp or stamp != _stamp_json():
         return
     try:
-        store.write_json(_total_cache_path(), {"stamp": _stamp_json(), "total": total})
+        store.write_json(_total_cache_path(), {"stamp": stamp, "total": total})
     except (OSError, ValueError):
         return  # a cache write must never break the read path
 
@@ -540,7 +559,7 @@ def _valid_runs() -> list[dict]:
     (measured ~11 ms per call at 24k rows). The cache only holds immutable
     values, and any append changes a stamp.
     """
-    stamp = store.ledger_stamp(store.verify_path())
+    stamp = (store.verify_path(), store.ledger_stamp(store.verify_path()))
     cached = _VALID_RUNS_CACHE.get(stamp)
     if cached is not None:
         return cached
@@ -552,7 +571,7 @@ def _valid_runs() -> list[dict]:
 
 
 def recent_with_total(
-    limit: int = RECENT_LIMIT_DEFAULT, session: str | None = None
+    limit: int = RECENT_LIMIT_DEFAULT, session: str | None = None, *, persist_cache: bool = True
 ) -> tuple[list[dict], int]:
     """``(slice, total)`` from ONE ledger read.
 
@@ -569,10 +588,11 @@ def recent_with_total(
         if total is not None:
             tail = store.tail_jsonl(store.verify_path(), bounded_limit)
             window = [row for row in (tail or []) if _valid_row(row)]
-            if len(window) == bounded_limit:
+            if len(window) == bounded_limit and total >= bounded_limit and _stamp_json() == stamp:
                 return window, total
         runs = _valid_runs()
-        _remember_total(len(runs))
+        if persist_cache and total is None:
+            _remember_total(len(runs), stamp)
         return runs[-bounded_limit:], len(runs)
     runs = _scoped(_valid_runs(), session)
     total = len(runs)
@@ -596,7 +616,7 @@ def count(session: str | None = None) -> int:
         if cached is not None:
             return cached
         total = len(_valid_runs())
-        _remember_total(total)
+        _remember_total(total, stamp)
         return total
     return len(_scoped(_valid_runs(), session))
 
@@ -608,11 +628,12 @@ def find(evidence_id: object) -> dict | None:
     failure text would otherwise be unreachable after the fact.
     """
     wanted = str(evidence_id or "").strip().casefold()
-    if not wanted:
+    if not re.fullmatch(r"ev-[0-9]{1,16}", wanted):
         return None
+    suffix = int(wanted[3:])
     for row in reversed(_valid_runs()):
         rid = row.get("id")
-        if isinstance(rid, str) and rid.casefold() == wanted:
+        if isinstance(rid, str) and int(rid[3:]) == suffix:
             return row
     return None
 
@@ -636,12 +657,12 @@ def _failure_guidance(entry: dict) -> tuple[str, str]:
             "The verification runner could not start the command, so nothing was verified.",
             "Check that the working directory still exists and the command is a valid shell string, then re-verify.",
         )
-    if exit_code == TIMEOUT_EXIT or "guard_verify: timeout" in low:
+    if "[guard_verify: timeout" in low:
         return (
-            f"Timed out (recorded as exit {TIMEOUT_EXIT}). The child process group was killed.",
+            f"Timed out (recorded as exit {TIMEOUT_EXIT}). The runner requested termination.",
             "Fix the hang, or pass a larger timeout_s (max 900). Stdin is closed, so a command that reads input sees EOF instead of waiting.",
         )
-    if exit_code == 127 or "command not found" in low or "not found" in low:
+    if exit_code == 127:
         return (
             "Exit 127 usually means the program is not on PATH.",
             "Check the executable name, the cwd above, and that the tool is installed (`guard_preflight` lists common tools). Then re-verify.",
@@ -711,7 +732,7 @@ def render_entry(entry: dict) -> str:
             )
         else:
             lines.append(
-                "fix: drop the trailing failure mask and re-run the command as-is. "
+                "fix: run the intended check directly, without a failure mask or unchecked pipeline. "
                 "Do not cite this id as proof."
             )
         lines.append("Nudge: this run is recorded, but exit 0 here is not evidence of success.")

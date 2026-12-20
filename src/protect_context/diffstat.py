@@ -17,7 +17,7 @@ def _lines(text: str) -> list[str]:
     """
     if text == "":
         return []
-    return (text[:-1] if text.endswith("\n") else text).split("\n")
+    return (text.removesuffix("\n")).split("\n")
 
 
 def line_count(text: str) -> int:

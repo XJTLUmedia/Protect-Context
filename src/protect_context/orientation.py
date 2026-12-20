@@ -49,7 +49,9 @@ def orientation_root(start: Path | None = None) -> Path:
         result = subprocess.run(
             ["git", "-C", str(candidate), "rev-parse", "--show-toplevel"],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
+            errors="replace",
             timeout=3,
             check=False,
         )

@@ -28,7 +28,6 @@ import time
 from datetime import datetime, timezone
 
 import humanize
-from pybreaker import CircuitBreaker, CircuitBreakerError
 
 from . import store, verify
 
@@ -68,7 +67,7 @@ def _reset_after(cfg: dict) -> float:
     """Seconds after which an idle streak stops blocking (0 = never)."""
     try:
         return float(max(0, int(cfg.get("loop_reset_after_s", RESET_AFTER_DEFAULT_S))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return float(RESET_AFTER_DEFAULT_S)
 
 
@@ -80,51 +79,16 @@ def _age_seconds(ts: object, now: float | None = None) -> float | None:
     return max(0.0, (time.time() if now is None else now) - key[1])
 
 
-def _parse_ts(ts: object) -> float | None:
-    """Epoch seconds for a stored timestamp, or None when missing/invalid."""
-    key = _timestamp_key(ts, 0)
-    if key[0] != 0:
-        return None
-    return float(key[1])
-
-
-def _breaker(cfg: dict) -> CircuitBreaker:
-    """A throwaway breaker configured to trip at exactly our block threshold."""
-    return CircuitBreaker(
-        fail_max=max(1, block_threshold(cfg)),
-        reset_timeout=_reset_after(cfg),
-        throw_new_error_on_trip=False,
-    )
-
-
 def _aged_out(count: int, ts: object, cfg: dict, now: float | None = None) -> bool:
-    """True when an open circuit's reset window has elapsed (HALF_OPEN).
+    """Read the persisted retry window without mutating a breaker's private clock.
 
-    The OPEN -> HALF_OPEN decision belongs to the vendored breaker, not to this
-    module: we build one, open it, and point its ``opened_at`` at the last
-    failure so its own ``before_call`` timeout check answers the question. An
-    injected ``now`` is applied by shifting ``opened_at`` by the same offset, so
-    a test can name the instant it means instead of racing the host clock.
-
-    An unknown timestamp is NOT aged out: a missing ts must never be read as
-    "old enough to unblock", or a legacy row would quietly disarm the brake.
+    Unknown timestamps and a zero reset interval never disarm a streak.
     """
-    if count < block_threshold(cfg):
-        return False  # never tripped
-    if _reset_after(cfg) <= 0:
-        return False  # 0 means never expire
-    at = _parse_ts(ts)
-    if at is None:
+    window = _reset_after(cfg)
+    if count < block_threshold(cfg) or window <= 0:
         return False
-    cb = _breaker(cfg)
-    cb.open()
-    skew = 0.0 if now is None else (time.time() - now)
-    cb._state_storage.opened_at = datetime.fromtimestamp(at + skew, tz=timezone.utc)
-    try:
-        cb.state.before_call(lambda: None)
-    except CircuitBreakerError:
-        return False  # still open: block
-    return True  # timeout elapsed, breaker went half-open: probe allowed
+    age = _age_seconds(ts, now)
+    return age is not None and age > window
 
 
 def _is_ledger_mirror(event: dict) -> bool:
@@ -177,7 +141,9 @@ def streaks(events: list[dict] | None = None, session: str | None = None) -> lis
         combined = [
             event
             for event in store.read_jsonl(store.events_path())
-            if not _is_ledger_mirror(event)
+            if event.get("session") == session
+            and event.get("kind") == "tool_result"
+            and not _is_ledger_mirror(event)
         ] + _verify_outcomes(session)
         events = [
             event
@@ -215,9 +181,9 @@ def streaks(events: list[dict] | None = None, session: str | None = None) -> lis
         )
         if ok is False or unproven:
             current[cmd] = current.get(cmd, 0) + 1
-            # Only a real failure timestamp moves the reset clock.
-            if ok is False:
-                last_ts[cmd] = str(e.get("ts") or "")
+            # Unproven attempts also age out. Otherwise two masked runs
+            # without an earlier failure would stay blocked forever.
+            last_ts[cmd] = str(e.get("ts") or "")
         elif ok is True:
             current.pop(cmd, None)
             last_ts.pop(cmd, None)

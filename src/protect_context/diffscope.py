@@ -78,7 +78,7 @@ def normalize_repo_relpath(path: str) -> str:
 def _git_bytes(args: list[str], *, stdin: bytes | None = None) -> bytes:
     try:
         r = subprocess.run(
-            ["git", *args], input=stdin, capture_output=True, timeout=15, check=False
+            ["git", *args], input=stdin if stdin is not None else b"", capture_output=True, timeout=15, check=False
         )
     except (OSError, subprocess.TimeoutExpired) as e:  # pragma: no cover — rare
         raise DiffError(f"git failed: {e}") from e

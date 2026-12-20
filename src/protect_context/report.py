@@ -40,13 +40,15 @@ def status() -> tuple[str, int]:
     d = diffscope.diff_audit(cfg=cfg)
     git_label = head or ("unborn" if d.get("unborn") else "no repo")
     lines = [
-        f"PC status · session {store.display_text(sid, 80)} · "
-        f"git {store.display_text(git_label, 80)}"
+        (f"PC status · session {store.display_text(sid, 80)} · "
+        f"git {store.display_text(git_label, 80)}")
     ]
     # What the agent is supposed to be doing, not just where the tree stands: the
     # task anchor exists, so the dashboard that answers "how is it going" must
     # show it (audit 2026-11-10).
-    task = store.load_state().get("task") or {}
+    task = store.load_state().get("task")
+    if not isinstance(task, dict):
+        task = {}
     task_text = store.display_text(task.get("text"), 120)
     if task_text:
         age = _task_age(task.get("ts"))
@@ -112,7 +114,14 @@ def status() -> tuple[str, int]:
             "untracked files before treating the diff as within budget."
         )
     elif warn:
-        nudge = f"Nudge: diff ≥ {cfg['diff_warn_lines']} lines — split it before it grows."
+        threshold = (
+            f"{cfg['diff_warn_lines']} lines"
+            if d["added"] + d["deleted"] >= cfg["diff_warn_lines"]
+            else f"{cfg['diff_warn_files']} files"
+        )
+        nudge = f"Nudge: diff ≥ {threshold} — split it before it grows."
+    elif last_label == "FAIL":
+        nudge = "Nudge: the last verification failed. Inspect the evidence and fix the cause before claiming success."
     elif last_label == "UNTRUSTED":
         nudge = (
             "Nudge: the latest verify exited 0 but is not trustworthy — "
