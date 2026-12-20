@@ -1,6 +1,6 @@
 /**
  * Store access for `.agent-guard/` (SPEC §2).
- * Node builtins only. lib modules stay free of pi imports.
+ * All store writers use the shared lease. File replacements use write-file-atomic.
  *
  * Appends are serialized by the shared atomic-directory lease below and are
  * single O_APPEND line writes.
@@ -15,7 +15,6 @@ import {
   writeFileSync,
   statSync,
   lstatSync,
-  unlinkSync,
   rmSync,
   realpathSync,
   openSync,
@@ -25,10 +24,19 @@ import {
 } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { hostname, homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import writeFileAtomic from "write-file-atomic";
 
-export const STORE_DIR_NAME = ".agent-guard";
+import {
+  ledgerFiles, linkedStore, parseLedgerLine, regularFile, retentionFor, segmentPath, STORE_DIR_NAME,
+} from "./ledger.mjs";
+
+export { ledgerFiles, LEDGER_MAX_BYTES, LEDGER_SEGMENTS, PROJECT_RETENTION, STORE_DIR_NAME } from "./ledger.mjs";
+
+function checkStoreDirectory(dir: string): void {
+  if (linkedStore(dir)) throw new Error(`Refusing to write through a linked project store: ${dir}`);
+}
 
 export function storeDir(cwd: string): string {
   return join(cwd, STORE_DIR_NAME);
@@ -36,6 +44,7 @@ export function storeDir(cwd: string): string {
 
 export function ensureStore(cwd: string): string {
   const dir = storeDir(cwd);
+  checkStoreDirectory(dir);
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -301,6 +310,7 @@ function lockNumber(value: number | undefined, fallback: number, minimum: number
 /** Run `fn` while holding the shared cross-runtime store lease for `dir`.
  * Acquisition either succeeds or throws; protected code never runs unlocked. */
 export function withStoreLock<T>(dir: string, fn: () => T, options: StoreLockOptions = {}): T {
+  checkStoreDirectory(dir);
   mkdirSync(dir, { recursive: true });
   const lockDir = join(realpathSync(dir), LOCK_DIR_NAME);
   const alreadyHeld = heldStoreLocks.get(lockDir);
@@ -388,9 +398,10 @@ function isolateTornTail(file: string): void {
 /** Append one JSON record as a single O_APPEND line write. The caller must
  *  already hold the store lock (see withStoreLock). */
 export function appendJsonlLocked(file: string, record: unknown): void {
+  checkStoreTarget(file);
   isolateTornTail(file);
   maybeRotateLedger(file);
-  appendFileSync(file, `${JSON.stringify(record)}\n`, "utf8");
+  appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 /** Existing file text, or "" when it is absent or unreadable. Used to size a
@@ -403,13 +414,31 @@ export function readTextIfExists(file: string): string {
   }
 }
 
+/** Only capture readable, small project text. Missing files start empty.
+ * A skipped snapshot returns null, never a fictitious full-file change. */
+export function projectTextSnapshot(cwd: string, name: string): string | null {
+  const file = resolve(cwd, name);
+  const outside = (path: string) => isAbsolute(path) || path === ".." || path.startsWith(`..${sep}`);
+  if (outside(relative(cwd, file))) return null;
+  try {
+    const st = lstatSync(file, { throwIfNoEntry: false });
+    if (!st) return "";
+    if (!st.isFile() || st.size > 1_048_576 || outside(relative(realpathSync(cwd), realpathSync(file)))) return null;
+    const bytes = readFileSync(file);
+    if (bytes.includes(0)) return null;
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 /** Replace a ledger's base file with `rows`, atomically and under the lock.
  *  Mirrors store.rewrite_jsonl: used for one-shot repairs that must not
  *  interleave with a concurrent append. Rotated segments are untouched. */
 export function rewriteJsonl(file: string, rows: unknown[]): void {
   withStoreLock(dirname(file), () => {
     const body = rows.map((row) => `${JSON.stringify(row)}\n`).join("");
-    writeFileSync(file, body, "utf8");
+    replaceFile(file, body);
   });
 }
 
@@ -418,62 +447,23 @@ export function appendJsonl(file: string, record: unknown): void {
   withStoreLock(dirname(file), () => appendJsonlLocked(file, record));
 }
 
-interface StatLike {
-  mtimeMs: number;
-  size: number;
-}
-
-function statOf(file: string): StatLike | null {
-  try {
-    const st = statSync(file);
-    return { mtimeMs: st.mtimeMs, size: st.size };
-  } catch {
-    return null;
-  }
-}
-
-/** Cheap change-detection stamp for a file ("mtimeMs:size"), or null when it
- *  does not exist. readJsonl caches the parse by the same signal; this lets
- *  callers also memoize higher-level derived state (e.g. the per-session
- *  evidence slice) so hot paths stay O(1) without re-reading the ledger. */
+/** File identity matters when a peer atomically replaces equal-size records. */
 export function fileStamp(file: string): string | null {
-  const st = statOf(file);
-  return st ? `${st.mtimeMs}:${st.size}` : null;
+  const st = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!st?.isFile() || st.nlink !== 1n) return null;
+  return `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}`;
 }
 
-const jsonlCache = new Map<string, { mtimeMs: number; size: number; data: unknown[] }>();
-
-/** Ledger bounding (SPEC §2): a ledger rotates to `<stem>.N.jsonl` once it
- *  passes LEDGER_MAX_BYTES, keeping at most LEDGER_SEGMENTS rotated files.
- *  Readers concatenate oldest-first, so "last N rows" stays correct and the
- *  newest evidence id (the basis for `ev-NNNN`) is never rotated away. */
-export const LEDGER_MAX_BYTES = 1_048_576;
-export const LEDGER_SEGMENTS = 3;
-
-function segmentPath(file: string, index: number): string {
-  const name = basename(file);
-  const dot = name.lastIndexOf(".");
-  const stem = dot === -1 ? name : name.slice(0, dot);
-  const ext = dot === -1 ? "" : name.slice(dot);
-  return join(dirname(file), `${stem}.${index}${ext}`);
+export function ledgerStamp(file: string): string {
+  return ledgerFiles(file).map((part) => `${part}:${fileStamp(part)}`).join("|");
 }
 
-/** Existing ledger files for `file`, OLDEST first: rotated segments (highest
- *  index first) and the live file last. */
-export function ledgerFiles(file: string): string[] {
-  const files: string[] = [];
-  for (let index = LEDGER_SEGMENTS; index >= 1; index -= 1) {
-    const segment = segmentPath(file, index);
-    if (existsSync(segment)) files.push(segment);
-  }
-  if (existsSync(file)) files.push(file);
-  return files;
-}
+const jsonlCache = new Map<string, { stamp: string; data: unknown[] }>();
 
 /** Journal tags whose rows must outlive ledger rotation (SPEC §2): a lesson is
  *  durable by definition, but the journal rotates like any other ledger, so
- *  rotation would eventually delete the oldest lessons. They are carried into
- *  the fresh live file instead, once per dropped segment. */
+ *  rotation would eventually delete the oldest lessons. They move to
+ *  the newest retained segment before the last copy is replaced. */
 const PINNED_TAGS = new Set(["lesson"]);
 
 function isPinnedRow(row: unknown): boolean {
@@ -486,76 +476,57 @@ function isPinnedRow(row: unknown): boolean {
 }
 
 function rowKey(row: unknown): string {
-  const r = (row ?? {}) as { ts?: unknown; text?: unknown };
-  return JSON.stringify([r.ts, r.text]);
+  const r = row as { id?: unknown; ts?: unknown; text?: unknown };
+  return JSON.stringify([r.id, r.ts, r.text]);
 }
 
-/** Pinned rows held by the segment rotation is about to overwrite. Must run
- *  BEFORE the shift: the segment at the drop index is replaced in place, so
- *  its old contents are gone afterwards. */
-function pinnedFromDroppedSegment(file: string): unknown[] {
-  if (basename(file) !== "journal.jsonl") return [];
-  const dropped = segmentPath(file, Math.max(1, LEDGER_SEGMENTS));
-  if (!existsSync(dropped)) return [];
-  return readJsonl<unknown>(dropped).filter(isPinnedRow);
-}
-
-/** Copy carried lessons into the fresh live file. A lesson carried at one
- *  rotation still exists at the next, so rows already surviving are skipped:
- *  each lesson is copied when its original segment is dropped, not every time. */
-function carryPinnedRows(file: string, carried: unknown[]): void {
+/** Save surviving lessons BEFORE overwriting their last copy. A failed write
+ * stops rotation, leaving the original segment intact for the next attempt. */
+function preserveLessons(file: string, dropped: string): void {
+  if (basename(file) !== "journal.jsonl" || !existsSync(dropped)) return;
+  const carried = readSegment<unknown>(dropped).filter(isPinnedRow);
   if (carried.length === 0) return;
-  const surviving = new Set(readJsonl<unknown>(file).map(rowKey));
-  const fresh = carried.filter((row) => !surviving.has(rowKey(row)));
-  if (fresh.length === 0) return;
-  try {
-    appendFileSync(file, fresh.map((row) => `${JSON.stringify(row)}\n`).join(""), "utf8");
-  } catch {
-    // Best-effort: a lesson that cannot be carried must never break the append
-    // that triggered the rotation.
+  const surviving = new Set<string>();
+  for (const part of ledgerFiles(file)) {
+    if (part === dropped) continue;
+    for (const row of readSegment<unknown>(part)) {
+      if (isPinnedRow(row)) surviving.add(rowKey(row));
+    }
   }
+  const fresh: string[] = [];
+  for (const row of carried) {
+    const key = rowKey(row);
+    if (!surviving.has(key)) fresh.push(JSON.stringify(row));
+    surviving.add(key);
+  }
+  if (fresh.length) appendFileSync(file, fresh.join("\n") + "\n", { encoding: "utf8", flush: true });
 }
 
 function maybeRotateLedger(file: string): void {
-  let size: number;
-  try {
-    size = statSync(file).size;
-  } catch {
-    return;
-  }
-  if (size < LEDGER_MAX_BYTES) return;
-  // Caller holds the store lease, so the shift cannot race another writer.
-  const carried = pinnedFromDroppedSegment(file);
-  for (let index = LEDGER_SEGMENTS - 1; index >= 1; index -= 1) {
+  const { bytes, segments } = retentionFor(file);
+  if ((lstatSync(file, { throwIfNoEntry: false })?.size ?? 0) < bytes) return;
+  for (let i = 1; i <= segments; i++) checkStoreTarget(segmentPath(file, i));
+  if (existsSync(segmentPath(file, segments - 1))) preserveLessons(file, segmentPath(file, segments));
+  for (let index = segments - 1; index >= 1; index -= 1) {
     const src = segmentPath(file, index);
     if (existsSync(src)) renameSync(src, segmentPath(file, index + 1));
   }
   renameSync(file, segmentPath(file, 1));
-  carryPinnedRows(file, carried);
 }
 
-function readOneJsonl<T>(file: string): T[] {
-  const st = statOf(file);
-  if (!st) return [];
+export function readSegment<T>(file: string): T[] {
+  const stamp = fileStamp(file);
+  if (!stamp || linkedStore(dirname(file))) return [];
   const cached = jsonlCache.get(file);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-    return cached.data as T[];
-  }
+  if (cached?.stamp === stamp) return cached.data as T[];
   const data: unknown[] = [];
   const text = readFileSync(file, "utf8");
   for (const line of text.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed === "") continue;
-    try {
-      const record = JSON.parse(trimmed) as unknown;
-      if (record !== null && typeof record === "object" && !Array.isArray(record)) {
-        data.push(record);
-      }
-    } catch {
-      // Skip malformed lines; the ledger stays readable.
-    }
+    const record = parseLedgerLine(line);
+    if (record !== null) data.push(record);
   }
-  jsonlCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, data });
+  if (jsonlCache.size >= 32 && !jsonlCache.has(file)) jsonlCache.delete(jsonlCache.keys().next().value!);
+  if (data.length <= 50_000 && text.length <= 8_388_608) jsonlCache.set(file, { stamp, data });
   return data as T[];
 }
 
@@ -564,35 +535,45 @@ function readOneJsonl<T>(file: string): T[] {
  *  matching the Python ledger reader. Results are cached by mtime+size. */
 export function readJsonl<T>(file: string): T[] {
   const data: unknown[] = [];
-  for (const segment of ledgerFiles(file)) data.push(...readOneJsonl<unknown>(segment));
+  for (const segment of ledgerFiles(file)) {
+    // A valid segment can hold more rows than the JS function argument limit.
+    try {
+      for (const row of readSegment<T>(segment)) data.push(row);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      // A peer rotated the file between the directory listing and the read.
+    }
+  }
   return data as T[];
 }
 
 export function readJson<T>(file: string): T | null {
-  if (!existsSync(file)) return null;
   try {
+    if (linkedStore(dirname(file)) || !regularFile(file)) return null;
     return JSON.parse(readFileSync(file, "utf8")) as T;
   } catch {
     return null;
   }
 }
 
-/** Atomic-ish JSON write: unique tmp file + rename. Creates parent dirs.
- *  Unique per-write tmp name avoids clobbering a concurrent writer's tmp. */
+/** Never follow a store file link when replacing or appending to it. */
+function checkStoreTarget(file: string): void {
+  checkStoreDirectory(dirname(file));
+  const st = lstatSync(file, { throwIfNoEntry: false });
+  if (st && (!st.isFile() || st.nlink > 1)) {
+    throw new Error(`Refusing to write a linked or special store file: ${file}`);
+  }
+}
+
+function replaceFile(file: string, body: string): void {
+  checkStoreTarget(file);
+  writeFileAtomic.sync(file, body, { mode: 0o600 });
+  jsonlCache.delete(file);
+}
+
 export function writeJson(file: string, value: unknown): void {
   mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-    renameSync(tmp, file);
-  } catch (e) {
-    try {
-      if (existsSync(tmp)) unlinkSync(tmp);
-    } catch {
-      /* best-effort cleanup */
-    }
-    throw e;
-  }
+  replaceFile(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 // ---------------------------------------------------------------------------
@@ -657,7 +638,7 @@ export const SESSION_KEEP = 8;
 export function defaultState(sessionId: string, gitHead: string | null): GuardState {
   return {
     current_session: { id: sessionId, started: new Date().toISOString(), git_head: gitHead },
-    sessions: {},
+    sessions: Object.create(null),
     counters: {},
   };
 }
@@ -707,6 +688,8 @@ function readSession(raw: unknown): SessionState | null {
   };
 }
 
+export const TASK_FILES_MAX = 40;
+
 /** Parse the optional task capture; malformed legacy values are dropped rather
  *  than rendered into a brief. */
 function readTask(raw: unknown): TaskCapture | undefined {
@@ -717,6 +700,10 @@ function readTask(raw: unknown): TaskCapture | undefined {
     text: value.text,
     source: value.source === "owner" ? "owner" : "prompt",
     ts: typeof value.ts === "string" ? value.ts : "",
+    ...(typeof value.session === "string" ? { session: value.session } : {}),
+    ...(Array.isArray(value.files)
+      ? { files: value.files.filter((file): file is string => typeof file === "string").slice(0, TASK_FILES_MAX) }
+      : {}),
   };
 }
 
@@ -731,7 +718,7 @@ export function loadState(cwd: string): GuardState | null {
       ? (value.current_session as Record<string, unknown>)
       : {};
   const gitHead = rawSession.git_head;
-  const sessions: Record<string, SessionState> = {};
+  const sessions: Record<string, SessionState> = Object.create(null);
   if (value.sessions !== null && typeof value.sessions === "object" && !Array.isArray(value.sessions)) {
     for (const [id, entry] of Object.entries(value.sessions as Record<string, unknown>)) {
       const parsed = readSession(entry);
@@ -757,7 +744,7 @@ export function loadState(cwd: string): GuardState | null {
     value.counters !== null && typeof value.counters === "object" && !Array.isArray(value.counters)
       ? (value.counters as Record<string, unknown>)
       : {};
-  const counters: Record<string, number | string> = {};
+  const counters: Record<string, number | string> = Object.create(null);
   for (const [key, candidate] of Object.entries(rawCounters)) {
     if (typeof candidate === "string" || (typeof candidate === "number" && Number.isFinite(candidate))) {
       counters[key] = candidate;
@@ -777,7 +764,7 @@ export function loadState(cwd: string): GuardState | null {
   // Python's load_state copies every top-level key and save_state writes the
   // mapping back; mirroring it keeps a key written by another surface alive.
   for (const [key, candidate] of Object.entries(value)) {
-    if (!KNOWN_STATE_KEYS.has(key)) state[key] = candidate;
+    if (!KNOWN_STATE_KEYS.has(key) && key !== "__proto__") state[key] = candidate;
   }
   return state;
 }
@@ -790,7 +777,7 @@ export function saveState(cwd: string, state: GuardState): void {
     String(b.updated ?? b.started ?? "").localeCompare(String(a.updated ?? a.started ?? "")),
   );
   const reserve = currentId !== "" && state.sessions[currentId] !== undefined ? 1 : 0;
-  const kept: Record<string, SessionState> = {};
+  const kept: Record<string, SessionState> = Object.create(null);
   for (const [id, entry] of ordered) {
     if (id === currentId) continue;
     if (Object.keys(kept).length >= SESSION_KEEP - reserve) break;
