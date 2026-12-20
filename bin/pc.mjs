@@ -1,57 +1,74 @@
 #!/usr/bin/env node
-/**
- * protect-context Node CLI.
- *
- * The pi extension and the Python CLI/MCP share one on-disk store
- * (.agent-guard/). This binary gives the npm side its own front door to that
- * same store, which is the surface `commander` (argument parsing), `ora`
- * (progress) and `glob` (path expansion) exist for.
- *
- * It deliberately only reads: every mutation still goes through the Python CLI
- * or the extension, so there is exactly one writer per concern.
- */
-
+/** Read-only Node front door to the shared project store. */
 import boxen from "boxen";
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 import Table from "cli-table3";
-import { globSync } from "glob";
-import { minimatch } from "minimatch";
+import { globIterateSync } from "glob";
+import { Minimatch } from "minimatch";
 import ora from "ora";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { isAbsolute, join, win32 } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
+import { ledgerFiles, linkedStore, parseLedgerLine, STORE_DIR_NAME } from "../extension/lib/ledger.mjs";
 
-const STORE = ".agent-guard";
+const store = join(process.cwd(), STORE_DIR_NAME);
 
-function storePath(name) {
-  return join(process.cwd(), STORE, name);
+function printTable(text) {
+  console.log(process.stdout.isTTY && !process.env.NO_COLOR ? text : stripVTControlCharacters(text));
 }
-
 const JournalRow = z.object({
+  id: z.string().optional(),
   ts: z.string().optional(),
   type: z.string().optional(),
-  text: z.string().optional(),
+  text: z.string().trim().min(1),
   tags: z.array(z.string()).optional(),
 });
 
-function readJsonl(path) {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8")
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return null;
-      }
-    })
-    .filter((row) => row !== null);
+function display(text, limit) {
+  const safe = stripVTControlCharacters(text.slice(0, 4 * limit))
+    .replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, " ").replace(/\s+/g, " ").trim();
+  const chars = Array.from(safe);
+  if (chars.length <= limit && text.length <= 4 * limit) return safe;
+  return chars.slice(0, limit - 1).join("") + "…";
 }
 
-const program = new Command();
+function countArg(max) {
+  return (raw) => {
+    if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > max) {
+      throw new InvalidArgumentError(`Expected a whole number from 1 to ${max}.`);
+    }
+    return Number(raw);
+  };
+}
 
-program
+async function withProgress(label, read) {
+  const spinner = process.stderr.isTTY ? ora(label).start() : undefined;
+  try {
+    return await read();
+  } finally {
+    spinner?.stop();
+  }
+}
+
+/** Stream records so a status count never retains an entire ledger in memory. */
+async function* records(name) {
+  if (linkedStore(store)) throw new Error("Refusing to follow a linked project store.");
+  for (const file of ledgerFiles(join(store, name))) {
+    const handle = await open(file, "r");
+    try {
+      for await (const line of handle.readLines({ crlfDelay: Infinity })) {
+        const row = parseLedgerLine(line);
+        if (row) yield row;
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+}
+
+const program = new Command()
   .name("pc")
   .description("Read the protect-context store (.agent-guard/) from Node")
   .version("3.4.0");
@@ -59,58 +76,89 @@ program
 program
   .command("journal")
   .description("show the most recent journal entries")
-  .option("-n, --tail <count>", "how many entries", "5")
-  .action((options) => {
-    const spin = ora("reading journal").start();
-    const rows = readJsonl(storePath("journal.jsonl"));
-    spin.stop();
+  .option("-n, --tail <count>", "how many entries (1–20)", countArg(20), 5)
+  .action(async ({ tail }) => {
+    const rows = await withProgress("reading journal", async () => {
+      const recent = [];
+      for await (const row of records("journal.jsonl")) {
+        const parsed = JournalRow.safeParse(row);
+        if (!parsed.success) continue;
+        const { id, ts, type, text, tags } = parsed.data;
+        const agent = tags?.some((tag) => tag.trim().toLowerCase() === "agent");
+        recent.push([
+          display(id ?? "—", 20), display(ts ?? "?", 32), display(type ?? "?", 16),
+          (agent ? "[agent] " : "") + display(text, 500),
+        ]);
+        if (recent.length > tail) recent.shift();
+      }
+      return recent;
+    });
     if (rows.length === 0) {
       console.log("journal: no entries yet");
       return;
     }
-    const tail = Math.max(1, Number.parseInt(options.tail, 10) || 5);
-    const table = new Table({ head: ["ts", "type", "text"], wordWrap: true, colWidths: [26, 12, 80] });
-    for (const row of rows.slice(-tail)) {
-      const parsed = JournalRow.safeParse(row);
-      if (!parsed.success) continue;
-      table.push([parsed.data.ts ?? "?", parsed.data.type ?? "?", parsed.data.text ?? ""]);
-    }
-    console.log(table.toString());
+    const table = new Table({ head: ["id", "ts", "type", "text"], wordWrap: true, colWidths: [13, 28, 13, 72] });
+    table.push(...rows);
+    printTable(table.toString());
   });
 
 program
   .command("files <pattern>")
-  .description("expand a glob inside the project")
-  .option("-l, --limit <count>", "maximum hits", "20")
-  .action((pattern, options) => {
-    const spin = ora(`globbing ${pattern}`).start();
-    const ignore = ["node_modules/**", "vendor/**"];
-    const hits = globSync(pattern, { nodir: true, ignore }).filter(
-      (hit) => !ignore.some((rule) => minimatch(hit, rule)),
-    );
-    spin.stop();
-    const limit = Math.max(1, Number.parseInt(options.limit, 10) || 20);
+  .description("match regular files inside the project, excluding .git, vendor and node_modules")
+  .option("-l, --limit <count>", "maximum hits (1–1000)", countArg(1000), 20)
+  .action(async (pattern, { limit }) => {
+    if (!pattern || pattern.length > 1024 || isAbsolute(pattern) || win32.isAbsolute(pattern)
+        || pattern.split(/[\\/]/).includes("..")) {
+      throw new Error("Use a project-relative pattern of 1–1024 characters without parent traversal.");
+    }
+    // The walker receives a fixed relative pattern. User input can only filter
+    // paths found under cwd, even when braces expand to an absolute path.
+    const matcher = new Minimatch(pattern.replace(/^(?:\.\/)+/, ""), {
+      nonegate: true, nocomment: true, braceExpandMax: 1024, nocase: process.platform === "win32",
+    });
+    const ignore = new Set([".git", "node_modules", "vendor"]);
+    const hits = await withProgress("matching project files", () => {
+      const found = [];
+      const entries = globIterateSync("**/*", {
+        nodir: true, dot: true, follow: false, withFileTypes: true,
+        ignore: {
+          childrenIgnored: (p) => p.isSymbolicLink() || ignore.has(p.name)
+            || (p.relativePosix() !== "" && !matcher.match(p.relativePosix(), true)),
+        },
+      });
+      for (const file of entries) {
+        const path = file.relativePosix();
+        if (!file.isFile() || !matcher.match(path)) continue;
+        found.push(display(path, 1024));
+        if (found.length > limit) break;
+      }
+      return found;
+    });
     for (const hit of hits.slice(0, limit)) console.log(hit);
-    if (hits.length > limit) console.log(`… ${hits.length - limit} more`);
+    if (hits.length > limit) console.log("… more matches (raise --limit)");
   });
 
 program
   .command("status")
-  .description("count rows in each store ledger")
-  .action(() => {
-    const spin = ora("reading store").start();
-    const counts = ["events.jsonl", "journal.jsonl", "verify_runs.jsonl"].map((name) => [
-      name,
-      readJsonl(storePath(name)).length,
-    ]);
-    spin.stop();
-    if (!existsSync(storePath(""))) {
-      console.log(`status: no store at ${STORE}/ (run the Python CLI once)`);
+  .description("count retained object rows across all ledger segments")
+  .action(async () => {
+    if (!existsSync(store)) {
+      console.log(`status: no store at ${STORE_DIR_NAME}/ (run the Python CLI once)`);
       return;
     }
     const table = new Table({ head: ["ledger", "rows"] });
-    for (const [name, count] of counts) table.push([name, count]);
-    console.log(boxen(table.toString(), { padding: 1, borderStyle: "round", title: "protect-context store" }));
+    await withProgress("reading store", async () => {
+      for (const name of ["events.jsonl", "journal.jsonl", "verify_runs.jsonl"]) {
+        let count = 0;
+        for await (const _ of records(name)) count++;
+        table.push([name, count]);
+      }
+    });
+    printTable(boxen(table.toString(), { padding: 1, borderStyle: "round", title: "protect-context store" }));
   });
 
-program.parse();
+try {
+  await program.parseAsync();
+} catch (error) {
+  program.error(`pc: ${display(error.message ?? String(error), 240)}`);
+}
