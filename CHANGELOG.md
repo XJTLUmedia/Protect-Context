@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Require owner opt-in before running stored correction checks. Keep agent
+  proposals unverified and restrict tool-driven removal to agent rules.
+- Preserve journal IDs, pinned lessons and per-session state across writers.
+  Align project retention and failed-run digests across Python and Pi.
+- Repair Typer argument handling and make `pc` read rotated ledgers.
+- Reduce runtime dependencies, validate release tooling and check the
+  publisher archive checksum before use.
+
 ## 3.4.0
 
 The brief is no longer extension-only, the store travels with the repo, and the
@@ -9,7 +19,7 @@ Mandarin half of the promise now works.
   only `package.json` had moved; `pyproject.toml`, `__init__.py`, `server.json`,
   `package-lock.json` (both places) and `bin/pc.mjs` still said 3.3.1, so
   `test_one_version_everywhere` failed and `pc --version` disagreed with the
-  package it shipped in. PyPI and the MCP Registry are still 3.3.1.
+  package it shipped in. PyPI and the MCP Registry were at 3.3.1 at the time.
 - **The Python CI job installs the extension's npm modules.** The cross-runtime
   parity tests (`tests/test_brief.py`, `tests/test_recall.py`) run the
   TypeScript through `node`, and `extension/lib/journal.ts` imports `pino`. The

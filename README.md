@@ -116,10 +116,9 @@ without turning the agent into a different agent.
 
 ## Quick start
 
-Python 3.10+ is required for the CLI and MCP server. Node 22.19+ is required
-only to validate the TypeScript extension from a checkout — pi supplies the
-extension's host modules and installs the npm dependencies the extension
-imports (`chalk`, `cosmiconfig`, `opossum`, `pino`) with the package.
+The Python CLI and MCP server require Python 3.10+. Use Node 22.19+ for the
+`pc` CLI and extension development. Pi supplies the host modules and installs
+the extension's npm dependencies with the package.
 
 ### Install the pi extension
 
@@ -422,7 +421,8 @@ Model-callable tools:
 | Tool | Arguments | Notes |
 |---|---|---|
 | `guard_verify` | `command`, `timeout_s` (default 180, clamped 1–900) | Records `ev-NNNN`; refusal on a blocked loop |
-| `guard_note` | `type`, `text`, optional `tags` | Forced to the `agent` trust level |
+| `guard_note` | `type`, `text`, optional `tags` and correction `check` | Always labelled `agent`. Checks remain proposals. |
+| `guard_brief` | `limit` (default 20) | Reads the compact brief without executing checks |
 | `guard_evidence` | `limit` (default 5), optional `evidence_id` | Read-only; the window shows each non-ok row's last output line, and `evidence_id` returns one run in full |
 | `guard_journal` | `limit` (0–20, default 5), optional `type` | Read-only; recovers decisions, corrections, and the agent's own earlier notes after a compaction |
 | `guard_recall` | `query`, `type`, `tags` (AND), `limit` (0–20, default 5), `evidence_id`, `cmd` | Read-only scan of the retained window; hits labelled `trusted` or `agent` |
@@ -433,7 +433,7 @@ Model-callable tools:
 | `guard_diff_audit` | — | Read-only diff size against the configured warn/hard thresholds |
 | `guard_preflight` | — | Read-only tool presence and versions; a slow probe reads `(version unavailable)`, never `missing` |
 | `guard_budget` | — | Read-only per-session tool-output characters and the top 5 tools |
-| `guard_contract` | `action` (`list`\|`add`\|`remove`), `text` | A model-called write lands in the project layer only; the personal layer stays owner-only |
+| `guard_contract` | `action`, `text` for add or `id` for remove | Agents can remove only agent-authored project constraints |
 | `guard_orientation` | — | Read-only bounded tree, language counts, and conventions files |
 
 ### MCP tools
@@ -443,6 +443,7 @@ Model-callable tools:
 | `guard_status` | local, initializing read | Session status digest |
 | `guard_verify` | **shell execution** (destructive, open-world) | Run a command, record evidence |
 | `guard_evidence` | read-only | Recent verification entries |
+| `guard_brief` | read-only | Compact task, contract, recall, loops and verification summary |
 | `guard_contract` | local mutation | `list` · `add` · `remove` |
 | `guard_note` | local append | Journal an entry (tagged `agent`) |
 | `guard_journal` | read-only | Recent journal entries, optionally filtered by type |
@@ -469,14 +470,36 @@ protect-context contract add "Keep the public API stable" [--global]
 protect-context contract remove ID [--global]
 protect-context note correction "use rg, not grep" --tags search
 protect-context journal [--limit 5] [--type decision]
+protect-context intent [--limit 5]
+protect-context brief [--limit 20] [--run-checks]
 protect-context recall [QUERY] [--type decision|correction|risk|note|evidence] [--tag TAG] [--limit 5] [--evidence-id ev-NNNN] [--cmd FINGERPRINT]
 protect-context orientation
 protect-context loops
 protect-context diff [--baseline REF]
 protect-context preflight
-protect-context budget
+protect-context budget [--limit 5]
 protect-context mcp
 ```
+
+The `protect-context-typer` entry point uses the same handlers and exit codes.
+The npm package also provides the read-only `pc status`, `pc journal` and
+`pc files` commands. File matching is confined to regular project files.
+
+### Reviewing correction checks
+
+An owner can attach a single printable command of up to 200 characters to a
+correction with `note correction` and `--check`. Review the exact stored
+commands in the journal before opting in. They run with your privileges.
+
+- `guard_brief` and ordinary CLI brief reads never execute stored commands.
+- `brief --run-checks` runs up to three recent owner checks. An agent-authored
+  check stays unverified. A masked exit zero cannot earn an honored result.
+- Pi runs checks at session startup only when the host environment variable
+  `PC_TRUSTED_CHECK_ROOT` names the exact absolute project directory. Pi
+  reuses those results during the session. Set this only for a trusted checkout.
+- Python callers can pass `run_checks=False` to `compose_brief` for a pure
+  read. Its default permits only owner checks just added in that process.
+  `run_checks=True` explicitly trusts the stored owner checks.
 
 ### Configuration
 
@@ -493,8 +516,12 @@ out-of-range values fall back to the frozen default.
 | `ctx_warn_pct` | `70` | First context-usage warning watermark |
 | `brief_mode` | `"changed"` | Inject only when the brief digest changes; `"always"` injects every turn |
 | `brief_max_precedents` | `3` | `lesson` precedents re-injected per brief (0–10; `0` disables the section) |
+| `loop_reset_after_s` | `300` | Allow a retry after this many idle seconds. Zero keeps the block active. |
+| `brief_checks` | `true` | Permit checks when separately authorized. False disables them. |
+| `brief_check_max` | `3` | Recent checks considered, capped at three. Zero disables checks. |
+| `brief_check_timeout_s` | `5` | Per-check timeout in seconds, from 1 to 30 |
 | `risk_confirm` | `true` | Ask once before a matching risky pi bash command when UI is available |
-| `preflight_tools` | `git`, `python3`, `pip`, `node`, `npm`, `rg`, `pytest` | Executables checked by preflight |
+| `preflight_tools` | `git`, `python3`, `pip`, `node`, `npm`, `rg`, `pytest` | Bare executable names resolved through PATH. Paths and arguments are skipped. |
 
 Numeric thresholds may be set to zero; the extension records an explicit first
 notification so a zero watermark does not silently disable alerts. Preflight
@@ -614,16 +641,16 @@ The optional personal layer lives outside the repository at
 `~/.config/protect-context/` (`contract.json`, `config.json`) and is never
 written implicitly; see *Making it yours* above.
 
-Ledgers bound themselves instead of growing forever: once `events.jsonl`,
-`verify_runs.jsonl` or `journal.jsonl` passes 1 MiB it rotates to
-`<name>.1.jsonl`, keeping at most three rotated segments and dropping the oldest.
-Reads concatenate the segments oldest-first, so recent rows and the highest
-evidence id always survive; `budget` and loop streaks describe the retained
-window. Rotation is lesson-aware: `journal` rows tagged `lesson` are carried
-into the fresh live file when their segment is dropped, so a durable precedent
-cannot be deleted by size-based rotation (each lesson is copied once, and a
-copy that somehow fails never breaks the append that triggered the rotation). Session baselines are keyed per session inside `state.json`, so parallel
-pi sessions in one repo no longer overwrite each other's watermarks.
+Each initialized project retains a live file and up to six rotated files per
+ledger. Rotation begins at 4 MiB. A regular `config.json`, `state.json` or
+`contract.json` identifies a project store. Standalone JSONL exports without
+this metadata use the earlier 1 MiB, three-segment window. Keep metadata
+alongside the ledgers when copying a project to preserve the full read window.
+
+Readers concatenate files oldest first. Before overwriting the oldest journal
+segment, both writers copy any surviving `lesson` entries to the newest retained
+segment. An I/O failure prevents the overwrite. Parallel Pi sessions have
+separate baselines inside `state.json`.
 
 Python and TypeScript use the same atomic-directory lease at
 `.agent-guard/.lock.d`, with an owner token, PID/hostname checks, bounded
@@ -766,14 +793,15 @@ rare-token veto), so five restatements of one decision cannot fill the answer.
 With no keywords and no filters, that is simply the newest retained rows. Each
 line is labelled `trusted` or `agent`. Agent hits stay unverified. `limit`
 clamps to 0–20 and defaults to 5. The command is read-only and does not create
-`.agent-guard/` when the store is absent. Rows rotated past the third segment
-are already gone and are not searched.
+`.agent-guard/` when the store is absent. Recall searches only the retained segments.
 
 ### Evidence and loop detection
 
-`guard_verify` runs your command with the caller's privileges, spools output to
-temporary files to bound RAM, and records one append-only entry: ID, exit code,
-duration, command, and a digest of the output. Stdin is closed, so a command
+`guard_verify` uses the caller's privileges and records the command, ID, exit
+code, duration and up to 2,000 output characters. Success retains the tail.
+Failures keep both ends so the original error and final summary survive.
+Python spools output to temporary files. Pi reports interruptions and output
+limit termination as failures. Stdin is closed, so a command
 cannot read the MCP protocol stream or hang waiting for input. IDs are
 allocated inside the shared lease, so parallel pi and CLI processes never
 collide. If the ledger's last line was torn by a crash, the next append starts
@@ -1037,12 +1065,10 @@ instead of leaving stale numbers in this README.
 - `state.json` is project-global. Atomic replacement prevents torn JSON, but
   simultaneous sessions can still overwrite notification/session state; use
   `PC_SESSION_ID` to separate ledger views, not state files.
-- Commands and the last 2,000 output characters are stored verbatim. There is
-  no automatic secret detector or redactor; never put credentials in commands or
-  verification output.
-- JSONL ledgers rotate once the live file passes 1 MiB, keeping three older
-  segments. Recall and the other readers see that retained window only; rows
-  rotated past the third segment are gone. Output views stay bounded.
+- The store contains commands, journal text and output excerpts. Review
+  tracked files for secrets before sharing. There is no automatic redaction.
+- Project ledgers rotate at 4 MiB and keep six older segments. Long-term
+  history beyond this window requires a separate archive.
 - Python verification bounds RAM by spooling output to temporary files, but a
   very noisy command can consume temporary disk until it exits. On Windows,
   killing the direct process cannot guarantee that every descendant exits.

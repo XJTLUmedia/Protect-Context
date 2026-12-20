@@ -106,21 +106,17 @@ built-in defaults  <  ~/.config/protect-context/  <  .agent-guard/
   session's entry on read (the file is only rewritten on the next save). The
   file is bounded to the 8 newest sessions (`SESSION_KEEP`), always keeping the
   current session.
-  current session.
-- **Rotation keeps lessons:** a `journal` row tagged `lesson` is copied into the
-  fresh live file when its segment is dropped, once, so a durable precedent
-  cannot be deleted by size-based rotation.
-- **Ledger bounding:** `events.jsonl`, `verify_runs.jsonl` and `journal.jsonl`
-  rotate to `<stem>.1.jsonl` … `<stem>.3.jsonl` once a live file passes 1 MiB
-  (`LEDGER_MAX_BYTES`, `LEDGER_SEGMENTS`), dropping the oldest segment. Readers
-  concatenate oldest-first, so "last N rows" and the maximum `ev-NNNN` id (the
-  basis for allocating the next id) always survive; totals that scan a whole
-  ledger (`budget`, loop streaks) describe the retained window.
+- **Retention.** Project ledgers rotate at 4 MiB and retain six older segments.
+  A regular `config.json`, `state.json` or `contract.json` identifies an
+  initialized store. Standalone JSONL exports retain the v1 1 MiB, three-segment
+  window. All readers process retained segments oldest first.
+- **Lessons.** Writers preserve pinned lessons in the newest retained segment
+  before overwriting the last copy. A failed preservation stops rotation.
 - **Fingerprint normalization:** trim, collapse all whitespace runs to single spaces. Nothing else.
-- **Digest:** last ≤2000 chars of combined stdout+stderr.
-- **Locking:** best-effort `fcntl.flock` on `.agent-guard/.lock` around appends (both implementations).
+- **Digest.** At most 2,000 characters from combined stdout and stderr. Keep the tail on success and both ends on failure.
+- **Locking.** Both runtimes hold the shared directory lease. Python also retains the legacy flock.
 - **Session label:** extension uses its session id; Python uses env `PC_SESSION_ID` else `"default"`.
-- `.agent-guard/` is gitignored except nothing — the whole dir is runtime state; defaults live in code on both sides (pinned identical by tests: same 12 constraint ids and texts). Rotated ledger segments (`<stem>.N.jsonl`) are runtime state too and stay ignored.
+- The owner tracks project store data. Machine-specific locks and temporary files are ignored.
 
 ### config.json defaults (both sides identical)
 
@@ -142,32 +138,23 @@ built-in defaults  <  ~/.config/protect-context/  <  .agent-guard/
 }
 ```
 
-### Amendment 2026-11-11 — correction checks
+### Correction checks, revised 2026-12-20
 
-The owner asked whether feedback actually changes behaviour next session; the
-store could record a correction but never test it. A **correction** may now
-carry one shell command that proves the rule still holds
-(`guard_note correction "…" --check "npm run check"`, CLI `note --check`, MCP/pi
-`guard_note` param `check`, ≤200 chars, one line). The brief runs at most
-`brief_check_max` of them (newest first) at session start and prints
-`- <journal id>: HONORED|VIOLATED|TIMEOUT · <command>` — the id is citable, and
-the command is always shown, so a check never runs invisibly.
-
-This is the one place a *read* surface executes store content, and the store is
-committed to the repository, so the limits are explicit rather than implied:
-only `correction` rows, only checks written through the explicit flag, at most
-`brief_check_max`, each killed at `brief_check_timeout_s`, with stdin and both
-streams discarded (a proving command answers with its exit code, not its log).
-`brief_checks: false` (or `brief_check_max: 0`) stops execution and the brief
-says `checks: not run (brief_checks=false)` — a disabled check is never silently
-absent. `shell=True` is by design, exactly as in `guard_verify` (SPEC §4): the
-command runs verbatim with the caller's own privileges. An owner who does not
-want store content executed must set `brief_checks: false`.
+A correction may carry a printable one-line command of up to 200 characters.
+An agent-authored proposal is always unverified. Read-only tools, ordinary
+CLI brief reads and compaction recovery never execute stored commands.
+Explicit owner authorization comes from CLI `brief --run-checks` or the Pi
+host variable `PC_TRUSTED_CHECK_ROOT` matching the absolute project directory.
+Pi evaluates checks at startup and caches results by entry ID and command.
+The Python API defaults to checks authored in the same process. Pass
+`run_checks=False` for a pure read or `True` for reviewed owner checks.
+Configuration can disable execution and lower the limit of three checks.
+The default timeout is five seconds per check, bounded to 1–30 seconds.
+A failed, timed out, invalid, untrusted or skipped check never proves success.
 
 ## 3. Python package `src/protect_context/`
 
-Journal entry shape stays frozen (`ts`, `type`, `text`, `tags`); two tag
-conventions make an entry reusable rather than merely stored:
+Journal rows retain `ts`, `type`, `text` and `tags`. New rows also carry `id` and `session`. A correction may include `check`. Two tag conventions support reuse.
 `lesson` marks a durable precedent that the brief re-injects every turn (ranked
 by task relevance, cap `brief_max_precedents`, default 3, 0 disables, ahead of
 the recent decision/note caps), and `satisfied` / `dissatisfied` on a
@@ -222,14 +209,14 @@ CLI verbs (mirror MCP tools; exit 0 ok / 1 warning triggered / 2 error):
 | `guard_loop_check` | — | failing-command streaks + advice |
 | `guard_diff_audit` | `baseline: str = null` | numstat vs HEAD/baseline, verdict vs thresholds |
 | `guard_preflight` | — | tool presence/versions, git-repo check |
-| `guard_brief` | — | the injected brief itself, rendered from the store (Python parity with `buildBrief`) |
+| `guard_brief` | `limit: int = 20` | bounded read of the stored context without shell execution |
 | `guard_budget` | — | session tool-output chars, est. tokens, top-5 tools |
 | `guard_journal` | `type?: "decision"\|"correction"\|"risk"\|"note", limit: int = 5` | recent journal rows, newest last, bounded; ends with a Nudge |
 | `guard_intent` | `limit: int = 5` | owner wants/needs/preferences/constraints/corrections/statements, provenance-labelled, no query |
 | `guard_recall` | `query?, type?, tag?, limit?, evidence_id?, cmd?` | ranked hits over the retained journal + evidence window (amendment 2026-11-06/2026-11-10) |
 | `guard_orientation` | — | repo tree, languages, conventions files, task anchor; memory digest for a new session |
 
-`guard_verify` runs via `subprocess.run(cmd, shell=True, timeout=timeout_s, capture_output=True)`; never raises on nonzero exit — it RECORDS it (that is the point).
+Python `guard_verify` uses `subprocess.Popen` with a shell, closed stdin and temporary output files. A nonzero exit is recorded as failed evidence.
 
 ### Amendment 2026-11-06 — local recall
 
@@ -599,9 +586,8 @@ Behaviour changes:
 7. **The task anchor gains `session`**, the join key that relates one task to
    the events and evidence rows of the same session.
 
-Both runtimes implement 1–3 and the mirrors are covered by tests on each side
-(`tests/test_journal.py`, `extension/test/journal.test.ts`); 4–5 are Python
-only because the digest and rotation live there.
+Both runtimes implement the journal, evidence digest and project retention
+rules. Pi additionally captures owner input and task changes during its lifecycle.
 
 ## 11. Parallel-writer ownership map (build time)
 
