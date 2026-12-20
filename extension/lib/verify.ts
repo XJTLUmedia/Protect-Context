@@ -3,6 +3,8 @@
  * Pure logic — no pi imports; command execution lives in index.ts.
  */
 
+import { stripVTControlCharacters } from "node:util";
+
 import { appendJsonl, readJsonl, verifyRunsPath } from "./store.ts";
 import { CMD_DISPLAY_MAX, truncLine } from "./brief.ts";
 import { normalizeCommand } from "./fingerprint.ts";
@@ -18,18 +20,29 @@ export interface VerifyRun {
   ms: number;
 }
 
-/** CSI / OSC / single-character escapes. Stripped before the digest cap so
- * color from pytest and compilers does not crowd out the error text. */
-const ANSI =
-  /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+const DIGEST_MAX = 2000;
+const MARKER = "\n[...]\n";
 
 export function stripAnsi(text: string): string {
-  return text.replace(ANSI, "");
+  return stripVTControlCharacters(text);
 }
 
-/** FROZEN digest rule: last ≤2000 chars of combined stdout+stderr. */
-export function digestOf(stdout: string, stderr: string): string {
-  return stripAnsi(`${stdout}${stderr}`).slice(-2000);
+function outputWindow(text: string, ok: boolean): string {
+  const window = DIGEST_MAX * 8;
+  if (text.length <= 2 * window) return stripAnsi(text);
+  const head = ok ? "" : stripAnsi(text.slice(0, window)) + MARKER;
+  return head + stripAnsi(text.slice(-window));
+}
+
+/** Match the Python ledger's character budget, including the omission marker. */
+export function digestOf(stdout: string, stderr: string, ok = true): string {
+  const text = outputWindow(stdout, ok) + outputWindow(stderr, ok);
+  const chars = Array.from(text);
+  if (chars.length <= DIGEST_MAX) return text.toWellFormed();
+  if (ok) return chars.slice(-DIGEST_MAX).join("").toWellFormed();
+  const head = Math.floor(DIGEST_MAX / 3);
+  return (chars.slice(0, head).join("") + MARKER +
+    chars.slice(-(DIGEST_MAX - head - MARKER.length)).join("")).toWellFormed();
 }
 
 /** A trailing failure mask, applied to unquoted text only. */
@@ -103,8 +116,11 @@ function shellQuote(text: string): string {
  *  verify.pipefail_rewrite() on the Python side. */
 export function pipefailRewrite(command: unknown): string {
   if (typeof command !== "string" || command.trim() === "" || command.includes("pipefail")) return "";
-  if (!shellShape(command).pipe) return "";
-  return `bash -o pipefail -c ${shellQuote(command)}`;
+  if (command.length > 800 || /[\p{C}\p{Z}]/u.test(command.replaceAll(" ", "")) || Array.from(command).length > 400) return "";
+  const shape = shellShape(command);
+  if (!shape.pipe || !shape.closed || shape.orOp || /[;&]/.test(shape.outside)) return "";
+  const rewrite = `bash -o pipefail -c ${shellQuote(command)}`;
+  return Array.from(rewrite).length <= 440 ? rewrite : "";
 }
 
 /** Reasons an exit-0 result must not be cited as proof. Empty when clean. */
@@ -112,7 +128,8 @@ export function trustIssues(command: string): string[] {
   if (command.trim() === "") return [];
   const shape = shellShape(command);
   const issues: string[] = [];
-  if (failureMasked(command)) {
+  const masked = MASK_TAIL.test(normalizeCommand(shape.outside));
+  if (masked) {
     issues.push(
       "The command masks failure (`|| true`, `|| :`, `; true`, or similar), so exit 0 does not prove the check passed.",
     );
@@ -121,7 +138,7 @@ export function trustIssues(command: string): string[] {
     issues.push(
       "The command contains a pipeline. Without `set -o pipefail`, the shell exit status is only the last stage, so an earlier failure can still look like success.",
     );
-  } else if (shape.orOp && !failureMasked(command)) {
+  } else if (shape.orOp && !masked) {
     issues.push(
       "The command uses `||`. Exit 0 can come from a later alternative rather than the check you meant to run.",
     );
@@ -134,15 +151,17 @@ export function trustIssues(command: string): string[] {
  * collapse onto the underlying command. Quoted masks are left alone. */
 export function loopKey(command: string): string {
   let fp = normalizeCommand(command);
-  while (fp.endsWith(";") && shellShape(fp).closed) fp = fp.slice(0, -1).trim();
-  const outside = normalizeCommand(shellShape(fp).outside);
-  const stripped = outside.replace(MASK_TAIL, "").trim();
-  if (stripped !== "" && stripped !== outside) return stripped;
+  if (fp.endsWith(";") && shellShape(fp).closed) {
+    let end = fp.length;
+    while (end && (fp[end - 1] === ";" || fp[end - 1] === " ")) end--;
+    fp = fp.slice(0, end);
+  }
+  if (failureMasked(fp)) return fp.replace(MASK_TAIL, "").trim() || fp;
   return fp;
 }
 
-export function outcomeLabel(run: { ok: boolean; cmd: string }): "ok" | "FAIL" | "UNTRUSTED" {
-  if (run.ok !== true) return "FAIL";
+export function outcomeLabel(run: { ok: boolean; cmd: string; exit?: number }): "ok" | "FAIL" | "UNTRUSTED" {
+  if (run.ok !== true || (run.exit !== undefined && run.exit !== 0)) return "FAIL";
   return trustIssues(run.cmd).length > 0 ? "UNTRUSTED" : "ok";
 }
 
@@ -159,14 +178,20 @@ export function clampTimeoutS(v: number | null | undefined): number {
   return Math.max(TIMEOUT_MIN_S, Math.min(TIMEOUT_MAX_S, t));
 }
 
+function evidenceNumber(id: unknown): number | null {
+  if (typeof id !== "string" || !/^ev-[0-9]{1,16}$/.test(id)) return null;
+  const n = Number(id.slice(3));
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 /** Next evidence id "ev-NNNN" based on the max existing suffix. */
 export function nextEvidenceId(runs: readonly unknown[]): string {
   let max = 0;
   for (const r of runs) {
     const id = r && typeof r === "object" ? (r as { id?: unknown }).id : null;
-    const m = typeof id === "string" ? id.match(/^ev-(\d+)$/) : null;
-    if (m) max = Math.max(max, Number(m[1]));
+    max = Math.max(max, evidenceNumber(id) ?? 0);
   }
+  if (max === Number.MAX_SAFE_INTEGER) throw new Error("evidence sequence exceeds the cross-runtime integer range");
   return `ev-${String(max + 1).padStart(4, "0")}`;
 }
 
@@ -185,16 +210,15 @@ function isVerifyRun(value: unknown): value is VerifyRun {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
   return (
-    typeof row.id === "string" &&
+    evidenceNumber(row.id) !== null &&
     typeof row.ts === "string" &&
     typeof row.session === "string" &&
-    typeof row.cmd === "string" &&
-    typeof row.exit === "number" &&
-    Number.isFinite(row.exit) &&
-    typeof row.ok === "boolean" &&
+    typeof row.cmd === "string" && row.cmd.trim() !== "" &&
+    Number.isSafeInteger(row.exit) &&
+    row.ok === (row.exit === 0) &&
     typeof row.digest === "string" &&
     typeof row.ms === "number" &&
-    Number.isFinite(row.ms)
+    row.ms >= 0 && row.ms <= Number.MAX_SAFE_INTEGER
   );
 }
 
@@ -235,6 +259,12 @@ function failureGuidance(run: VerifyRun): { why: string; fix: string } {
       why: "The verification runner could not start the command, so nothing was verified.",
       fix: "Check that the working directory still exists and the command is a valid shell string, then re-verify.",
     };
+  }
+  if (low.includes("[guard_verify: output limit")) {
+    return { why: "Pi stopped the command at its output limit.", fix: "Reduce the output or redirect it to a file and re-verify." };
+  }
+  if (low.includes("[guard_verify: cancelled]")) {
+    return { why: "Verification was cancelled.", fix: "Re-run the intended check before claiming success." };
   }
   if (run.exit === 124 || low.includes("guard_verify: timeout")) {
     return {
@@ -309,7 +339,7 @@ export function renderVerifyReport(run: VerifyRun, cwd?: string): string {
       lines.push(`fix: re-run exactly this so every pipeline stage counts: ${rewrite} — do not cite this id as proof.`);
     } else {
       lines.push(
-        "fix: drop the trailing failure mask and re-run the command as-is. Do not cite this id as proof.",
+        "fix: run the intended check directly, without a failure mask or unchecked pipeline. Do not cite this id as proof.",
       );
     }
     lines.push("Nudge: this run is recorded, but exit 0 here is not evidence of success.");

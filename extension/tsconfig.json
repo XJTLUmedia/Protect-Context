@@ -3,12 +3,13 @@
     "target": "es2022",
     "module": "nodenext",
     "moduleResolution": "nodenext",
-    "lib": ["es2022"],
+    "lib": ["es2022", "es2023.array", "es2024.string"],
     "types": ["node"],
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
+    "allowJs": true,
     "forceConsistentCasingInFileNames": true
   },
   "include": ["index.ts", "lib/**/*.ts", "test/**/*.ts"]

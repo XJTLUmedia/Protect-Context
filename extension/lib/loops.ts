@@ -3,9 +3,6 @@
  * Pure logic — no pi imports.
  */
 
-
-import CircuitBreaker from "opossum";
-
 import type { EventRecord } from "./events.ts";
 import { normalizeOneLine } from "./text.ts";
 import { failureMasked, loopKey, trustIssues, type VerifyRun } from "./verify.ts";
@@ -96,6 +93,7 @@ export function failedAttempts(events: EventRecord[], session: string): Map<stri
       ok: typeof e.ok === "boolean" ? e.ok : null,
       exit: typeof e.exit === "number" && Number.isFinite(e.exit) ? e.exit : null,
       order: 0,
+      unproven: e.tool === "guard_verify" && e.ok === true && trustIssues(e.cmd).length > 0,
     });
   }
   return map;
@@ -147,11 +145,8 @@ export function failedAttemptsFromLedgers(
   return map;
 }
 
-/**
- * Block when prior failures >= loop_block_after - 1 (3rd default attempt).
- * The max(1, …) clamp mirrors loops.block_threshold() on the Python side:
- * loop_block_after=1 must never block a command with zero prior failures.
- */
+/** Reconstruct the retry window from ledger time. Reading a timestamp
+ * should never allocate a live breaker's timers or event listeners. */
 export function loopIsStale(
   lastFailedAt: string | null | undefined,
   resetAfterMs: number,
@@ -161,14 +156,7 @@ export function loopIsStale(
   if (lastFailedAt === null || lastFailedAt === undefined || lastFailedAt === "") return false; // unknown age never disarms
   const at = timestampMillis(lastFailedAt);
   if (at === null) return false;
-  // opossum owns the OPEN -> HALF_OPEN transition: rebuild the breaker in the
-  // state the elapsed time implies and let it answer instead of comparing here.
-  const aged = nowMs - at > resetAfterMs;
-  const breaker = new CircuitBreaker(() => true, {
-    resetTimeout: resetAfterMs,
-    state: aged ? { closed: false, halfOpen: true } : { closed: false, open: true },
-  });
-  return breaker.halfOpen;
+  return nowMs - at > resetAfterMs;
 }
 
 /**
@@ -228,9 +216,13 @@ export function noteLoopOutcome(
   ok: boolean,
   exit: number | null,
   tool = "bash",
+  ts = new Date().toISOString(),
 ): void {
   if (!toolMayStreak(tool)) return;
-  applyOutcome(map, { ts: "", cmd, ok, exit, order: 0 });
+  applyOutcome(map, {
+    ts, cmd, ok, exit, order: 0,
+    unproven: tool === "guard_verify" && ok && trustIssues(cmd).length > 0,
+  });
 }
 
 /** Same, computed from raw events (disk path). */

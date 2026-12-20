@@ -3,7 +3,6 @@
  */
 
 import { existsSync } from "node:fs";
-import { cosmiconfigSync } from "cosmiconfig";
 import { DEFAULT_CONFIG, type GuardConfig } from "./defaults.ts";
 import { configPath, readJson, storeDir, userConfigPath, withStoreLock, writeJson } from "./store.ts";
 
@@ -81,7 +80,7 @@ function layerExtras(raw: Record<string, unknown> | null): Record<string, unknow
 function explicitProjectKeys(raw: Record<string, unknown> | null): Record<string, unknown> | undefined {
   if (!raw) return undefined;
   const defaults: Record<string, unknown> = Object.fromEntries(Object.entries(DEFAULT_CONFIG));
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null);
   for (const [key, value] of Object.entries(raw)) {
     if (JSON.stringify(value) === JSON.stringify(defaults[key])) continue;
     out[key] = value;
@@ -95,26 +94,18 @@ function explicitProjectKeys(raw: Record<string, unknown> | null): Record<string
  * has the documented configuration surface without the Python CLI; the seed is
  * the built-in defaults, never the merged view. Corrupt files are never
  * overwritten. */
-/** One config layer, read through cosmiconfig's loaders so JSON/JSON5/YAML and
- * a missing file are all handled the same way. Falls back to the plain reader
- * when the file exists but cannot be parsed. */
-const explorer = cosmiconfigSync("protect-context", { searchPlaces: [] });
-
-function readLayer<T>(path: string): T | null {
-  if (!path) return null;
-  try {
-    const loaded = explorer.load(path);
-    return (loaded?.config as T) ?? null;
-  } catch {
-    return readJson<T>(path);
-  }
+function readLayer(path: string): Record<string, unknown> | null {
+  // Only these two JSON files are configuration. Avoid repository-wide
+  // discovery, executable loaders and stale cached reads in a long-lived host.
+  const value = readJson<unknown>(path);
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
 function readLoadedConfig(cwd: string): LoadedConfig {
   const path = configPath(cwd);
   const existed = existsSync(path);
-  const personalRaw = readLayer<Record<string, unknown>>(userConfigPath());
-  const projectRaw = readLayer<Record<string, unknown>>(path);
+  const personalRaw = readLayer(userConfigPath());
+  const projectRaw = readLayer(path);
   const personal = mergeConfig(personalRaw ?? undefined);
   const config = mergeConfig(explicitProjectKeys(projectRaw), personal);
   const extras = { ...layerExtras(personalRaw), ...layerExtras(projectRaw) };
