@@ -29,7 +29,7 @@ export interface GuardConfig {
   brief_mode: "changed" | "always";
   /** How many `lesson` precedents the brief re-injects (0 disables it). */
   brief_max_precedents: number;
-  /** Run correction checks at session start (false prints them without running). */
+  /** Allow owner-authorized correction checks at session start. */
   brief_checks: boolean;
   /** How many correction checks one brief runs (0 disables execution). */
   brief_check_max: number;

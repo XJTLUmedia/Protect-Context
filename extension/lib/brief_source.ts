@@ -8,14 +8,16 @@
  * fixture. Anything changed here needs the Python twin changed with it.
  */
 
-import { spawnSync } from "node:child_process";
 import { type BriefInput, BRIEF_MAX_CHECKS, buildBrief } from "./brief.ts";
 import { loadConfig } from "./config.ts";
-import { loadContract } from "./contract.ts";
+import { readContract } from "./contract.ts";
 import type { GuardConfig } from "./defaults.ts";
 import type { EventRecord } from "./events.ts";
 import {
   type JournalEntry,
+  validCheck,
+  hasAgentTag,
+  sanitizeJournalText,
   intentClassified,
   readJournal,
   recentAgentEntries,
@@ -25,53 +27,63 @@ import {
 import { failedAttemptsFromLedgers, openLoopsFromMap } from "./loops.ts";
 import { trustedRecallPool } from "./recall.ts";
 import { eventsPath, loadState, readJsonl } from "./store.ts";
-import { outcomeLabel, readVerifyRuns, runsForSession } from "./verify.ts";
+import { outcomeLabel, readVerifyRuns, runsForSession, trustIssues } from "./verify.ts";
 
 /** Raw event ledger rows (the disk view of a session's command history). */
 function readEvents(cwd: string): EventRecord[] {
   return readJsonl<EventRecord>(eventsPath(cwd));
 }
 
-/**
- * Run the commands that prove recent corrections still hold.
- *
- * This is the one place the extension executes store content, so the rules are
- * deliberately narrow (mirrors brief.collect_checks): only `correction` rows,
- * newest first, at most `brief_check_max`, each killed at
- * `brief_check_timeout_s`, output discarded (a proving command answers with its
- * exit code, not its log), and `brief_checks = false` turns execution off while
- * still printing the command in the brief.
- */
+type Check = { id: string; cmd: string; status: string };
+
+/** The journal supplies suggestions, never permission to execute them.
+ * Only results from this session and this exact check can be reused. */
 export function collectChecks(
   journal: JournalEntry[],
   cfg: GuardConfig,
-  cwd: string,
-): Array<{ id: string; cmd: string; status: string }> {
+  results: ReadonlyMap<string, string> = new Map(),
+): Check[] {
   if (!cfg.brief_checks) return [];
-  const limit = Math.max(0, Math.min(cfg.brief_check_max, BRIEF_MAX_CHECKS));
-  const timeoutMs = Math.max(1, Math.min(cfg.brief_check_timeout_s, 30)) * 1000;
-  const out: Array<{ id: string; cmd: string; status: string }> = [];
-  for (const entry of [...journal].reverse()) {
-    if (out.length >= limit) break;
-    if (entry.type !== "correction") continue;
-    const command = typeof entry.check === "string" ? entry.check : "";
-    if (command === "") continue;
-    const run = spawnSync(command, {
-      shell: true,
-      cwd,
-      timeout: timeoutMs,
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    let status = "ERROR";
-    if (run.error !== undefined && run.error !== null) {
-      status = (run.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? "TIMEOUT" : "ERROR";
-    } else if (typeof run.status === "number") {
-      status = run.status === 0 ? "HONORED" : "VIOLATED";
-    }
-    out.push({ id: entry.id ?? "(no id)", cmd: command.slice(0, 80), status });
+  const limit = Math.min(cfg.brief_check_max, BRIEF_MAX_CHECKS);
+  const out: Check[] = [];
+  for (let i = journal.length - 1; i >= 0 && out.length < limit; i--) {
+    const entry = journal[i];
+    const cmd = entry.check;
+    if (entry.type !== "correction" || typeof cmd !== "string" || !cmd.trim()) continue;
+    const id = sanitizeJournalText(entry.id, 40) || "(no id)";
+    let status = "NOT RUN";
+    if (hasAgentTag(entry.tags)) status = "UNVERIFIED";
+    else if (!validCheck(cmd)) status = "INVALID";
+    else status = results.get(JSON.stringify([id, cmd])) ?? status;
+    out.push({ id, cmd, status });
   }
   return out;
+}
+
+/** Called once on session start, only for a project trusted by the host.
+ * Brief reads and compaction recovery never start processes. */
+export async function runSessionChecks(
+  cwd: string,
+  cfg: GuardConfig,
+  execute: (cmd: string, timeoutMs: number) => Promise<{ code: number; killed: boolean; truncated?: boolean }>,
+): Promise<Map<string, string>> {
+  const results = new Map<string, string>();
+  const timeoutMs = Math.max(1, Math.min(cfg.brief_check_timeout_s, 30)) * 1000;
+  for (const check of collectChecks(readJournal(cwd), cfg)) {
+    if (check.status !== "NOT RUN") continue;
+    let status = "ERROR";
+    try {
+      const run = await execute(check.cmd, timeoutMs);
+      if (run.truncated) status = "ERROR";
+      else if (run.killed) status = "TIMEOUT";
+      else if (run.code !== 0) status = "VIOLATED";
+      else status = trustIssues(check.cmd).length ? "UNTRUSTED" : "HONORED";
+    } catch {
+      // The remaining checks and the owner's brief still matter.
+    }
+    results.set(JSON.stringify([check.id, check.cmd]), status);
+  }
+  return results;
 }
 
 /** Inputs `buildBrief` needs, read from the shared store. */
@@ -79,21 +91,25 @@ export function briefInputsFromStore(
   cwd: string,
   sessionId: string,
   cfg: GuardConfig = loadConfig(cwd).config,
+  results?: ReadonlyMap<string, string>,
 ): BriefInput {
   const journal = readJournal(cwd);
   const runs = runsForSession(readVerifyRuns(cwd), sessionId);
   const last = runs.length > 0 ? runs[runs.length - 1] : null;
   const loops = openLoopsFromMap(
-    failedAttemptsFromLedgers(readEvents(cwd), readVerifyRuns(cwd), sessionId),
+    failedAttemptsFromLedgers(readEvents(cwd), runs, sessionId),
     cfg.loop_block_after,
     cfg.loop_reset_after_s * 1000,
   ).slice(0, 2);
   return {
     task: loadState(cwd)?.task?.text ?? null,
-    contract: loadContract(cwd).constraints,
+    contract: readContract(cwd).constraints,
     // Full lists, never pre-sliced: buildBrief owns the caps and reports how
     // many rows each cap hid.
-    precedents: [...journal].reverse().filter((entry) => sanitizeTags(entry.tags).includes("lesson")),
+    precedents: [...journal].reverse().filter((entry) =>
+      ["decision", "correction", "note"].includes(entry.type) && !hasAgentTag(entry.tags)
+      && sanitizeTags(entry.tags).some((tag) => tag.toLowerCase() === "lesson"),
+    ),
     precedentsCap: cfg.brief_max_precedents,
     decisions: trustedEntries(journal, "decision"),
     corrections: trustedEntries(journal, "correction"),
@@ -112,10 +128,8 @@ export function briefInputsFromStore(
     loops,
     // The trust label travels with the id: a masked exit 0 must never read like
     // a clean run on the line that anchors evidence-before-success.
-    // Executed here, not in buildBrief: the renderer stays pure so both
-    // runtimes can be compared byte-for-byte on the same input.
-    checks: collectChecks(journal, cfg, cwd),
-    checksDisabled: !cfg.brief_checks,
+    checks: collectChecks(journal, cfg, results),
+    checksDisabled: !cfg.brief_checks || cfg.brief_check_max === 0,
     lastEvidence: last
       ? { id: last.id, exit: last.exit, cmd: last.cmd, ms: last.ms, label: outcomeLabel(last) }
       : null,
@@ -127,6 +141,7 @@ export function composeBriefFromStore(
   cwd: string,
   sessionId: string,
   cfg: GuardConfig = loadConfig(cwd).config,
+  results?: ReadonlyMap<string, string>,
 ): string {
-  return buildBrief(briefInputsFromStore(cwd, sessionId, cfg));
+  return buildBrief(briefInputsFromStore(cwd, sessionId, cfg, results));
 }

@@ -49,11 +49,11 @@ function isConstraint(value: unknown): value is Constraint {
 }
 
 /** Caller must hold the shared store lease. */
-function loadContractUnlocked(cwd: string, forMutation = false): Contract {
+function loadContractUnlocked(cwd: string, forMutation = false, seedMissing = true): Contract {
   const file = contractPath(cwd);
   if (!existsSync(file)) {
     const seeded = cloneDefaultContract();
-    saveContractUnlocked(cwd, seeded);
+    if (seedMissing) saveContractUnlocked(cwd, seeded);
     return seeded;
   }
   const existing = readJson<unknown>(file);
@@ -113,6 +113,12 @@ export function mergeConstraints(project: Constraint[], personal: Constraint[]):
 /** Effective contract (project + personal) while the caller holds the lease. */
 function effectiveContractUnlocked(cwd: string, forMutation = false): Contract {
   const project = loadContractUnlocked(cwd, forMutation);
+  return { version: 1, constraints: mergeConstraints(project.constraints, personalConstraints()) };
+}
+
+/** Read-only composition must not seed a store or take a write lease. */
+export function readContract(cwd: string): Contract {
+  const project = loadContractUnlocked(cwd, false, false);
   return { version: 1, constraints: mergeConstraints(project.constraints, personalConstraints()) };
 }
 
@@ -260,9 +266,16 @@ export function addConstraint(cwd: string, text: string, source = "agent", scope
   return addConstraintWithStatus(cwd, text, source, scope).constraint;
 }
 
-export function removeConstraint(cwd: string, id: string, scope: ContractScope = "project"): boolean {
+export class ProtectedConstraintError extends Error {}
+
+export function removeConstraint(
+  cwd: string, id: string, scope: ContractScope = "project", actor: "agent" | "owner" = "owner",
+): boolean {
   return withStoreLock(scopeRoot(cwd, scope), () => {
     const rows = scopeRows(cwd, scope);
+    if (actor === "agent" && (scope !== "project" || rows.some((c) => c.id === id && c.source !== "agent"))) {
+      throw new ProtectedConstraintError("Only agent-authored project constraints may be removed");
+    }
     const kept = rows.filter((c) => c.id !== id);
     if (kept.length === rows.length) return false;
     saveScope(cwd, scope, kept);

@@ -1,7 +1,7 @@
 /**
  * Local recall over the retained journal and evidence window.
  *
- * Readers use readJsonl, so the live ledger plus up to three rotated segments
+ * Readers use readJsonl, so the live ledger plus up to six rotated segments
  * are concatenated oldest-first — the same window every other reader sees.
  * No embeddings and no extra index. Filters combine with AND.
  *

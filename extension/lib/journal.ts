@@ -4,8 +4,14 @@
  */
 
 import pino from "pino";
+import { existsSync } from "node:fs";
 
-import { appendJsonl, journalPath, loadState, readJsonl, rewriteJsonl, saveState } from "./store.ts";
+import { loadConfig } from "./config.ts";
+
+import {
+  appendJsonlLocked, configPath, defaultState, journalPath, ledgerFiles, loadState,
+  readJsonl, readSegment, rewriteJsonl, saveState, storeDir, withStoreLock,
+} from "./store.ts";
 import { normalizeOneLine } from "./text.ts";
 
 export type JournalType = "decision" | "correction" | "risk" | "note";
@@ -19,8 +25,7 @@ export interface JournalEntry {
   type: JournalType;
   text: string;
   tags: string[];
-  /** Correction only: the shell command that proves the rule still holds. The
-   *  brief runs it (bounded, timed out) and labels HONORED / VIOLATED. */
+  /** Correction only. A check is a proposal pending owner review. */
   check?: string;
 }
 
@@ -286,41 +291,52 @@ export function tagsWithRequired(
   return [...clean.slice(0, TAG_COUNT_CAP - 1), requiredClean];
 }
 
-function nextJournalSeq(cwd: string, existing: JournalEntry[]): number {
-  const state = loadState(cwd);
-  let current = (state?.counters as Record<string, number | string> | undefined)?.journal_seq;
-  if (typeof current !== "number" || !Number.isInteger(current)) {
-    current = existing.reduce((high, row) => {
-      const raw = typeof row.id === "string" ? row.id : "";
-      const n = raw.startsWith("jn-") ? Number.parseInt(raw.slice(3), 10) : Number.NaN;
-      return Number.isInteger(n) ? Math.max(high, n) : high;
-    }, 0);
-  }
-  const seq = (current as number) + 1;
-  if (state) {
-    state.counters = { ...state.counters, journal_seq: seq };
-    saveState(cwd, state);
-  }
-  return seq;
+function journalNumber(raw: unknown): number {
+  if (typeof raw !== "string" || !/^jn-[0-9]{1,16}$/.test(raw)) return 0;
+  const n = Number(raw.slice(3));
+  return Number.isSafeInteger(n) ? n : 0;
 }
 
-/** One-shot repair: give every legacy row an id, in file order. Mirrors
- *  journal._ensure_ids — numbering the ledger in file order is the only
- *  assignment that cannot reorder history, and it is a no-op afterwards. */
-function ensureIds(cwd: string): void {
+function journalId(seq: number): string {
+  if (!Number.isSafeInteger(seq)) throw new Error("journal sequence exceeds the cross-runtime integer range");
+  return `jn-${String(seq).padStart(4, "0")}`;
+}
+
+/** Caller holds the append lease. Reserve existing IDs even when state was
+ * restored from an older snapshot. Repair only the segments missing IDs. */
+function nextJournalId(cwd: string): string {
+  if (!existsSync(configPath(cwd))) loadConfig(cwd, true); // include all project segments before repair
+  const state = loadState(cwd) ?? defaultState("", null);
+  const counter = state.counters.journal_seq;
+  let seq = typeof counter === "number" && Number.isSafeInteger(counter) ? Math.max(0, counter) : 0;
   const rows = readJournal(cwd);
-  if (rows.length === 0 || rows.every((row) => typeof row.id === "string" && row.id !== "")) return;
-  const repaired = rows.map((row, index) => ({ ...row, id: `jn-${String(index + 1).padStart(4, "0")}` }));
-  rewriteJsonl(journalPath(cwd), repaired);
-  const state = loadState(cwd);
-  if (state) {
-    state.counters = { ...state.counters, journal_seq: repaired.length };
-    saveState(cwd, state);
+  let needsRepair = false;
+  for (const row of rows) {
+    const n = journalNumber(row.id);
+    if (!n) needsRepair = true;
+    seq = Math.max(seq, n);
   }
+  if (needsRepair) {
+    for (const segment of ledgerFiles(journalPath(cwd))) {
+      const data = readSegment<JournalEntry>(segment);
+      if (!data.some((row) => !journalNumber(row.id))) continue;
+      rewriteJsonl(segment, data.map((row) => journalNumber(row.id) ? row : { ...row, id: journalId(++seq) }));
+    }
+  }
+  const id = journalId(++seq);
+  state.counters.journal_seq = seq;
+  saveState(cwd, state);
+  return id;
 }
 
 /** A check is one shell command, not a script: one line, bounded length. */
 export const CHECK_CAP = 200;
+
+export function validCheck(command: unknown): command is string {
+  return typeof command === "string" && command.length > 0 && command.length <= CHECK_CAP * 2 &&
+    command.trim() === command && !/[\p{C}\p{Z}]/u.test(command.replaceAll(" ", "")) &&
+    Array.from(command).length <= CHECK_CAP;
+}
 
 export function appendJournal(
   cwd: string,
@@ -344,23 +360,24 @@ export function appendJournal(
   if (cleanText === "") throw new Error("journal text must not be blank");
   // A check proves a correction; anywhere else it would execute with nothing to
   // prove (mirrors journal.add).
-  const cleanCheck = entry.check === null || entry.check === undefined
-    ? ""
-    : sanitizeJournalText(entry.check, CHECK_CAP);
+  if (entry.check != null && typeof entry.check !== "string") throw new Error("check must be text");
+  const cleanCheck = (entry.check ?? "").replace(/[\r\n]+/g, " ").trim();
+  if (cleanCheck && !validCheck(cleanCheck)) {
+    throw new Error(`check must be one printable command of at most ${CHECK_CAP} characters`);
+  }
   if (cleanCheck !== "" && entry.type !== "correction") {
     throw new Error("check applies to a correction");
   }
-  const supplied = typeof entry.text === "string" ? entry.text.length : 0;
-  if (supplied > cleanText.length) {
+  const supplied = typeof entry.text === "string" ? Array.from(entry.text).length : 0;
+  const kept = Array.from(cleanText).length;
+  if (supplied > kept) {
     journalLog.warn(
-      { supplied, kept: cleanText.length, cap: TEXT_CAP },
+      { supplied, kept, cap: TEXT_CAP },
       "journal text truncated to TEXT_CAP",
     );
   }
   // The display cap must never drop provenance: a row written as an agent note
   // stays unverified even when the caller's tag list overflows.
-  // Repair legacy rows before allocating so ids stay chronological.
-  ensureIds(cwd);
   let tags = sanitizeTags(entry.tags);
   const suppliedAgent = tagCandidates(entry.tags).some(
     (tag) => normalizeOneLine(tag, TAG_TEXT_CAP).toLowerCase() === "agent",
@@ -368,17 +385,19 @@ export function appendJournal(
   if (suppliedAgent && !tags.some((tag) => tag.toLowerCase() === "agent")) {
     tags = [...tags.slice(0, TAG_COUNT_CAP - 1), "agent"];
   }
-  const full: JournalEntry = {
-    ts: new Date().toISOString(),
-    type: entry.type,
-    id: `jn-${String(nextJournalSeq(cwd, readJournal(cwd))).padStart(4, "0")}`,
-    session: entry.session ?? null,
-    text: cleanText,
-    tags: mergeIntentTags(cleanText, tags),
-    ...(cleanCheck === "" ? {} : { check: cleanCheck }),
-  };
-  appendJsonl(journalPath(cwd), full);
-  return full;
+  return withStoreLock(storeDir(cwd), () => {
+    const full: JournalEntry = {
+      id: nextJournalId(cwd),
+      session: entry.session ?? null,
+      ts: new Date().toISOString(),
+      type: entry.type,
+      text: cleanText,
+      tags: mergeIntentTags(cleanText, tags),
+      ...(cleanCheck === "" ? {} : { check: cleanCheck }),
+    };
+    appendJsonlLocked(journalPath(cwd), full);
+    return full;
+  });
 }
 
 export function readJournal(cwd: string): JournalEntry[] {
@@ -453,7 +472,11 @@ export function renderJournal(entries: JournalEntry[], total: number, type?: Jou
     const entryType = normalizeOneLine(entry.type, 16) || "unknown";
     const text = sanitizeJournalText(entry.text) || "(blank legacy entry)";
     const tags = sanitizeTags(entry.tags);
-    lines.push(`${ts} · ${entryType} · ${text}${tags.length > 0 ? ` [${tags.join(",")}]` : ""}`);
+    const id = normalizeOneLine(entry.id, 40);
+    const cmd = validCheck(entry.check) ? entry.check : sanitizeJournalText(entry.check, CHECK_CAP);
+    const check = entryType === "correction" ? cmd : "";
+    const suffix = check ? ` · check: ${check}` : "";
+    lines.push(`${ts}${id ? ` · ${id}` : ""} · ${entryType} · ${text}${tags.length > 0 ? ` [${tags.join(",")}]` : ""}${suffix}`);
   }
   lines.push("Nudge: re-read durable decisions and corrections before resuming work.");
   return lines.join("\n");

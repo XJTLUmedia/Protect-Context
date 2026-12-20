@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import type { Constraint } from "./defaults.ts";
 import type { LoopInfo } from "./loops.ts";
 import { normalizeOneLine, trunc } from "./text.ts";
-import { hasAgentTag } from "./journal.ts";
+import { CHECK_CAP, hasAgentTag } from "./journal.ts";
 
 export function sha1Hex(s: string): string {
   return createHash("sha1").update(s, "utf8").digest("hex");
@@ -418,7 +418,7 @@ export function buildBrief(input: BriefInput): string {
     lines.push("checks:");
     for (const check of checks.slice(0, BRIEF_MAX_CHECKS)) {
       lines.push(
-        `- ${truncLine(check.id, 40) || "(no id)"}: ${truncLine(check.status, 16)} · ${truncLine(check.cmd, CMD_DISPLAY_MAX)}`,
+        `- ${truncLine(check.id, 40) || "(no id)"}: ${truncLine(check.status, 16)} · ${truncLine(check.cmd, CHECK_CAP)}`,
       );
     }
   } else if (input.checksDisabled) {
