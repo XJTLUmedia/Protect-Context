@@ -3,7 +3,7 @@
 The repositories under ``vendor/`` are upstream checkouts, not packages this
 project owns.  Their names collide with same-named releases on PyPI, so this
 module puts the clone roots on ``sys.path`` *ahead* of site-packages: when the
-CLI or the MCP server imports ``tenacity``, ``typer``, ``pybreaker`` or
+CLI or the MCP server imports ``tenacity``, ``typer`` or
 ``pydantic_settings`` it gets the vendored checkout, which is the point of
 vendoring them.
 
@@ -27,7 +27,6 @@ VENDOR_ROOT = Path(__file__).resolve().parents[2] / "vendor"
 # Each entry is the directory that must be on sys.path for the package to be
 # importable.  Upstream layouts differ, so these are literal relative paths.
 VENDOR_PATHS: tuple[tuple[str, str], ...] = (
-    ("pybreaker", "pybreaker/src"),
     ("tenacity", "tenacity"),
     ("typer", "typer"),
     ("pydantic_settings", "pydantic-settings"),

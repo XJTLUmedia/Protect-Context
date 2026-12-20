@@ -2,7 +2,7 @@
 
 The mature third-party projects this suite builds on are vendored under
 ``vendor/`` (see :mod:`protect_context.vendored`).  Activation happens here, on
-package import, so it runs before any submodule asks for ``pybreaker``,
+package import, so it runs before any submodule asks for
 ``tenacity``, ``typer`` or ``pydantic_settings`` — those names then resolve to
 the checkout instead of to a separately installed release.
 """
