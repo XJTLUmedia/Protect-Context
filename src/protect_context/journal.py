@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import deque
+from pathlib import Path
 
 from . import store
 
@@ -247,7 +249,7 @@ def _entry_intent(entry: dict) -> list[str]:
     never borrow the owner-typed relaxation.
     """
     tags = {tag.casefold() for tag in _normalise_tags(entry.get("tags"))}
-    owner_prompt = OWNER_PROMPT_TAG in tags and "agent" not in tags
+    owner_prompt = OWNER_PROMPT_TAG in tags and not _is_agent_entry(entry)
     detected = set(detect_intent(entry.get("text"), owner_authored=owner_prompt))
     kinds = [tag for tag in INTENT_TAGS if tag in tags or tag in detected]
     if not kinds and owner_prompt:
@@ -323,15 +325,30 @@ def _supplied_tag(tags: object, wanted: str) -> bool:
     return any(_normalise_text(tag, TAG_TEXT_CAP).casefold() == wanted for tag in candidates)
 
 
-def _normalise_check(value: object) -> str:
-    """The one-line proving command attached to a correction ("" when absent).
+# Preserve the direct add → compose workflow without inheriting execution
+# authority from a checkout, a previous process, or a model-authored entry.
+_LOCAL_CHECKS: deque[tuple[Path, str, str, str]] = deque(maxlen=3)
 
-    Same sanitiser as journal text, so a check cannot smuggle a control
-    character or a second line into the store the brief will execute.
-    """
+
+def authored_here(entry: dict) -> bool:
+    """Was this exact owner check submitted by this Python caller?"""
+    return (store.journal_path(), entry.get("id"), entry.get("ts"), entry.get("check")) in _LOCAL_CHECKS
+
+
+def valid_check(command: str) -> bool:
+    return 0 < len(command) <= CHECK_CAP and command == command.strip() and command.isprintable()
+
+
+def _normalise_check(value: object) -> str:
+    """Keep quoted whitespace intact and never truncate executable text."""
     if value is None or value is False:
         return ""
-    return _normalise_text(value, CHECK_CAP)
+    if not isinstance(value, str):
+        raise TypeError("check must be text")
+    command = re.sub(r"[\r\n]+", " ", value).strip(" ")
+    if command and not valid_check(command):
+        raise ValueError(f"check must be one printable command of at most {CHECK_CAP} characters")
+    return command
 
 
 def _validate_type(jtype: str | None) -> None:
@@ -385,66 +402,53 @@ def _note_lesson_triggers(jtype: str | None, tags: list[str], notes: list[str]) 
     )
 
 
-def _infer_seq(rows: list[dict]) -> int:
-    """Highest numeric journal id already on disk, or the row count."""
-    highest = 0
-    for row in rows:
-        raw = row.get("id")
-        if isinstance(raw, str) and raw.startswith("jn-") and raw[3:].isdigit():
-            highest = max(highest, int(raw[3:]))
-    return highest
-
-
-def _ensure_ids() -> None:
-    """One-shot repair: give every legacy row an id, in file order.
-
-    Rows written before ids existed had no stable handle, so a decision could
-    only be cited by recency position. Numbering the whole ledger in file order
-    (ids sorted == chronologically sorted) is the only assignment that cannot
-    reorder history; it runs once and is a no-op afterwards.
-    """
-    rows = store.read_jsonl(store.journal_path())
-    if not rows or all(_normalise_text(row.get("id"), 16) for row in rows):
-        return
-    for index, row in enumerate(rows, start=1):
-        row["id"] = f"jn-{index:04d}"
-    store.rewrite_jsonl(store.journal_path(), rows)
-    state = store.load_state()
-    counters = state.get("counters")
-    if not isinstance(counters, dict):
-        counters = {}
-        state["counters"] = counters
-    counters["journal_seq"] = len(rows)
-    store.save_state(state)
+def _journal_number(value: object) -> int:
+    if not isinstance(value, str) or not re.fullmatch(r"jn-[0-9]{1,16}", value):
+        return 0
+    number = int(value[3:])
+    return number if number <= 2**53 - 1 else 0
 
 
 def _next_seq() -> int:
-    """Allocate the next durable journal id.
+    """Allocate under the append lease, preserving previously cited IDs.
 
-    The counter lives in state.json rather than being derived from the ledger,
-    so rotation can never hand out an id twice. Legacy rows written before ids
-    existed still bound the floor via _infer_seq.
+    A stale state file must never move the counter back. Repair legacy rows in
+    their original segments, leaving both rotated history and cached rows alone.
     """
+    store.ensure()  # identify a project before scanning all retained IDs
+    path = store.journal_path()
     state = store.load_state()
     counters = state.get("counters")
     if not isinstance(counters, dict):
-        counters = {}
-        state["counters"] = counters
-    current = counters.get("journal_seq")
-    if not isinstance(current, int) or isinstance(current, bool):
-        current = _infer_seq(store.read_jsonl(store.journal_path()))
-    seq = current + 1
-    counters["journal_seq"] = seq
+        counters = state["counters"] = {}
+    seq = counters.get("journal_seq")
+    if type(seq) is not int or not 0 <= seq < 2**53:
+        seq = 0
+    rows = store.read_jsonl(path)
+    seq = max(seq, max((_journal_number(row.get("id")) for row in rows), default=0))
+    if any(not _journal_number(row.get("id")) for row in rows):
+        for segment in store.ledger_files(path):
+            data = store.read_segment(segment)
+            changed = False
+            for row in data:
+                if not _journal_number(row.get("id")):
+                    seq += 1
+                    row["id"] = f"jn-{seq:04d}"
+                    changed = True
+            if changed:
+                store.rewrite_jsonl(segment, data)
+    if seq >= 2**53 - 1:
+        raise ValueError("journal sequence exceeds the cross-runtime integer range")
+    counters["journal_seq"] = seq + 1
     store.save_state(state)
-    return seq
+    return seq + 1
 
 
 def add(jtype: str, text: str, tags: list[str] | None = None, check: object = None) -> dict:
     """Append a cleaned journal entry; reject unknown types and blank text.
 
-    ``check`` attaches the command that proves a *correction* still holds. The
-    brief runs it at session start, so it is accepted only on a correction: a
-    check on a note or a risk would execute without anything to prove.
+    ``check`` attaches a command for later review to a correction. A local
+    Python caller can run its own newly authored checks while composing a brief.
     """
     _validate_type(jtype)
     clean_text = _normalise_text(text, TEXT_CAP)
@@ -465,25 +469,21 @@ def add(jtype: str, text: str, tags: list[str] | None = None, check: object = No
         clean_tags = clean_tags[: TAG_COUNT_CAP - 1] + ["agent"]
     clean_tags = _merge_intent_tags(clean_text, clean_tags, notes)
     _note_lesson_triggers(jtype, clean_tags, notes)
-    # Repair the ledger before allocating, so ids stay chronological even for
-    # rows written before the field existed.
-    _ensure_ids()
-    entry = {
-        "id": f"jn-{_next_seq():04d}",
-        # Which session made the call: without it a decision and the evidence
-        # that proved it relate only by timestamp proximity.
-        "session": store.session_id(),
-        "ts": store.now_ts(),
-        "type": jtype,
-        "text": clean_text,
-        "tags": clean_tags,
-    }
-    if clean_check:
-        entry["check"] = clean_check
-    # The row is written with the frozen four keys only; display notes are
-    # attached to the returned copy afterwards, so they never reach disk.
-    stored = dict(entry)
-    store.append_jsonl(store.journal_path(), stored)
+    # ID repair, allocation and append are one cross-runtime transaction.
+    def make_entry() -> dict:
+        return {
+            "id": f"jn-{_next_seq():04d}",
+            "session": store.session_id(),
+            "ts": store.now_ts(),
+            "type": jtype,
+            "text": clean_text,
+            "tags": clean_tags,
+            **({"check": clean_check} if clean_check else {}),
+        }
+
+    entry = store.locked_append(store.journal_path(), make_entry)
+    if clean_check and clean_check == check and not _is_agent_entry(entry):
+        _LOCAL_CHECKS.append((store.journal_path(), entry["id"], entry["ts"], clean_check))
     if notes:
         entry["ack_notes"] = notes
     return entry
@@ -525,8 +525,15 @@ def render_ack(entry: dict, total: int) -> str:
     tags = _normalise_tags(entry.get("tags"))
     tag_s = (" · tags: " + ", ".join(tags)) if tags else ""
     nudge = NUDGE_BY_TYPE.get(jtype, "Nudge: review the journal before resuming work.")
+    if jtype == "correction" and not _is_agent_entry(entry):
+        nudge = (
+            "Nudge: saved as an owner correction. Review unverified agent suggestions "
+            "before adopting them with /guard-note."
+        )
     notes = entry.get("ack_notes")
     head = f"logged {jtype or 'entry'} #{total}{tag_s}"
+    if entry.get("id"):
+        head += f" · {store.display_text(entry['id'], 40)}"
     if isinstance(notes, list) and notes:
         head += "".join(f"\nnote: {store.display_text(note, 200)}" for note in notes)
     return f"{head}\n{nudge}"
@@ -546,9 +553,12 @@ def render_recent(entries: list[dict], total: int, jtype: str | None = None) -> 
         tag_s = f" [{','.join(tags)}]" if tags else ""
         # The id is what makes a decision citable the way ev-NNNN makes a run
         # citable; legacy rows written before ids simply omit it.
-        eid = _normalise_text(entry.get("id"), 16)
+        eid = _normalise_text(entry.get("id"), 40)
         id_s = f" · {eid}" if eid else ""
-        lines.append(f"{ts} · {entry_type} · {text}{tag_s}{id_s}")
+        raw_check = entry.get("check")
+        command = raw_check if isinstance(raw_check, str) and valid_check(raw_check) else _normalise_text(raw_check, CHECK_CAP)
+        check_s = f" · check: {command}" if command and entry_type == "correction" else ""
+        lines.append(f"{ts}{id_s} · {entry_type} · {text}{tag_s}{check_s}")
     lines.append("Nudge: re-read durable decisions and corrections before resuming work.")
     return "\n".join(lines)
 
@@ -596,7 +606,7 @@ def intent_with_total(
 
 def _is_agent_entry(entry: dict) -> bool:
     """True when the row carries the reserved `agent` provenance tag."""
-    return "agent" in {tag.casefold() for tag in _normalise_tags(entry.get("tags"))}
+    return _supplied_tag(entry.get("tags"), "agent")
 
 
 def render_intent(
@@ -608,8 +618,8 @@ def render_intent(
         f"{tag.removeprefix('owner-')} {counts.get(tag, 0)}" for tag in INTENT_KINDS
     )
     lines = [
-        f"PC intent · {len(shown)} of {max(0, int(total))} owner statements · {counts_s}"
-        f" · owner {counts.get('owner', 0)} · agent {counts.get('agent', 0)}"
+        (f"PC intent · {len(shown)} of {max(0, int(total))} owner statements · {counts_s}"
+        f" · owner {counts.get('owner', 0)} · agent {counts.get('agent', 0)}")
     ]
     for entry, kinds in reversed(shown):
         ts = _normalise_text(entry.get("ts"), 32) or "unknown-time"

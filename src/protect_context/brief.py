@@ -212,7 +212,7 @@ def select_task_recall(task: str, pool: list[dict], visible: set[str]) -> list[d
     hits: list[dict] = []
     for entry in pool:
         tags = [tag.lower() for tag in sanitize_tags(entry.get("tags"))]
-        if "agent" in tags:
+        if has_agent_tag(entry.get("tags")):
             continue
         matched = any(
             tag in keywords or (" " in tag and tag in task_fold) for tag in tags
@@ -365,7 +365,7 @@ def build_brief(data: dict) -> str:
             lines.append(
                 f"- {trunc_line(check.get('id'), 40) or '(no id)'}: "
                 f"{trunc_line(check.get('status'), 16)} · "
-                f"{trunc_line(check.get('cmd'), CMD_DISPLAY_MAX)}"
+                f"{trunc_line(check.get('cmd'), journal_mod.CHECK_CAP)}"
             )
     elif data.get("checks_disabled"):
         # Silent disabling would make an unproved correction look checked.
@@ -422,7 +422,7 @@ def _agent_entries(entries_newest: list[dict]) -> list[dict]:
     ]
 
 
-def brief_inputs(cfg: dict | None = None) -> dict:
+def brief_inputs(cfg: dict | None = None, *, run_checks: bool | None = False) -> dict:
     """Assemble ``build_brief`` input from the store (parity with composeBrief)."""
     # Read-only surface: never seed the store just to render a brief.
     cfg = store.load_config(create=False) if cfg is None else cfg
@@ -441,7 +441,7 @@ def brief_inputs(cfg: dict | None = None) -> dict:
         {"cmd": s["cmd"], "failures": s["count"]} for s in blocking[:BRIEF_MAX_LOOPS]
     ]
 
-    runs = [r for r in store.read_jsonl(store.verify_path()) if isinstance(r, dict)]
+    runs = verify_mod.recent(1, session=store.session_id())
     last = runs[-1] if runs else None
     last_evidence = (
         {
@@ -461,7 +461,9 @@ def brief_inputs(cfg: dict | None = None) -> dict:
         "precedents": [
             entry
             for entry in newest
-            if "lesson" in set(journal_mod._normalise_tags(entry.get("tags")))
+            if not journal_mod._is_agent_entry(entry)
+            and entry.get("type") in ("decision", "correction", "note")
+            and journal_mod._supplied_tag(entry.get("tags"), "lesson")
         ],
         "precedents_cap": cfg.get("brief_max_precedents", BRIEF_MAX_PRECEDENTS),
         "decisions": _trusted(newest, "decision"),
@@ -480,7 +482,7 @@ def brief_inputs(cfg: dict | None = None) -> dict:
         "owner_intent": [entry for entry, _kinds in reversed(journal_mod.intent_classified(entries))],
         "loops": brief_loops,
         "last_evidence": last_evidence,
-        "checks": collect_checks(entries, cfg),
+        "checks": collect_checks(entries, cfg, run_checks=run_checks),
         # A cap of 0 disables execution too: the brief must not imply a check
         # ran when the budget forbade it.
         "checks_disabled": not bool(cfg.get("brief_checks", True))
@@ -488,39 +490,36 @@ def brief_inputs(cfg: dict | None = None) -> dict:
     }
 
 
-def collect_checks(entries: list[dict], cfg: dict) -> list[dict]:
-    """Run the commands that prove recent corrections still hold.
+def collect_checks(entries: list[dict], cfg: dict, *, run_checks: bool | None = False) -> list[dict]:
+    """Show stored checks. Only a trusted caller can request execution.
 
-    A correction may carry ``check`` (``guard_note correction … --check CMD``).
-    This is the one place protect-context executes store content, so the rules
-    are deliberately narrow: only ``correction`` rows, newest first, at most
-    ``brief_check_max``, each killed at ``brief_check_timeout_s``, output
-    discarded (a proving command answers with its exit code, not its log), and
-    ``brief_checks = false`` turns execution off while still printing the
-    command. Returns ``[]`` when the owner disabled checks.
+    Project data cannot grant permission. Agent commands are always proposals.
+    Never execute more commands than the renderer can show.
     """
     if not cfg.get("brief_checks", True):
         return []
-    limit = _bounded_int(cfg.get("brief_check_max"), BRIEF_MAX_CHECKS, 0, 20)
-    if limit == 0:
-        return []
+    limit = _bounded_int(cfg.get("brief_check_max"), BRIEF_MAX_CHECKS, 0, BRIEF_MAX_CHECKS)
     timeout = _bounded_int(cfg.get("brief_check_timeout_s"), CHECK_TIMEOUT_DEFAULT_S, 1, 30)
     checks: list[dict] = []
     for entry in reversed(entries):
         if len(checks) >= limit:
             break
-        if entry.get("type") != "correction":
-            continue
         command = entry.get("check")
-        if not isinstance(command, str) or not command:
+        if entry.get("type") != "correction" or not isinstance(command, str) or not command.strip():
             continue
-        checks.append(
-            {
-                "id": trunc_line(entry.get("id"), 40) or "(no id)",
-                "cmd": trunc_line(command, CMD_DISPLAY_MAX),
-                "status": _run_check(command, timeout),
-            }
-        )
+        if journal_mod._is_agent_entry(entry):
+            status = "UNVERIFIED"
+        elif not journal_mod.valid_check(command):
+            status = "INVALID"
+        elif run_checks is not True and (run_checks is not None or not journal_mod.authored_here(entry)):
+            status = "NOT RUN"
+        else:
+            status = _run_check(command, timeout)
+        checks.append({
+            "id": trunc_line(entry.get("id"), 40) or "(no id)",
+            "cmd": trunc_line(command, journal_mod.CHECK_CAP),
+            "status": status,
+        })
     return checks
 
 
@@ -533,31 +532,32 @@ def _bounded_int(value: object, default: int, low: int, high: int) -> int:
 def _run_check(command: str, timeout_s: int) -> str:
     """HONORED / VIOLATED / TIMEOUT / ERROR — never raises, never blocks long."""
     try:
-        # shell=True is BY DESIGN, exactly as in verify.py (SPEC §4): a check is
-        # a shell command the owner wrote (pipes, env prefixes, builtins) and it
-        # runs with the caller's own privileges. This is not a sandbox; the
-        # mitigating controls are the explicit --check flag, the correction-only
-        # rule, the cap, the timeout and the opt-out — not argument escaping.
-        # pi-lens-ignore: python-command-injection
-        completed = subprocess.run(  # noqa: S602
+        process = subprocess.Popen(
             command,
             shell=True,
-            cwd=os.getcwd(),
+            start_new_session=os.name == "posix",
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=timeout_s,
         )
-    except subprocess.TimeoutExpired:
-        return "TIMEOUT"
+        timed_out, code = verify_mod._wait_for_exit(process, timeout_s)
     except (OSError, ValueError):
         return "ERROR"
-    return "HONORED" if completed.returncode == 0 else "VIOLATED"
+    if timed_out:
+        return "TIMEOUT"
+    if code != 0:
+        return "VIOLATED"
+    return "UNTRUSTED" if verify_mod.trust_issues(command) else "HONORED"
 
 
-def compose_brief(cfg: dict | None = None) -> str:
-    """Render the brief for this project from the shared store."""
-    return build_brief(brief_inputs(cfg))
+def compose_brief(cfg: dict | None = None, *, run_checks: bool | None = None) -> str:
+    """Compose the brief. Never implicitly execute checks loaded from disk.
+
+    By default the Python API can run up to three owner checks submitted via
+    journal.add in this process. False is a pure read. True explicitly trusts
+    reviewed owner checks in the project. Agent suggestions never execute.
+    """
+    return build_brief(brief_inputs(cfg, run_checks=run_checks))
 
 
 def render(brief: str, limit: int = 20) -> str:

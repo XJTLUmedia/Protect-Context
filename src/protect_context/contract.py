@@ -37,7 +37,11 @@ class ContractIntegrityError(ValueError):
     """Raised when mutating would overwrite unreadable owner contract data."""
 
 
-class SeedConstraintRemovalError(ValueError):
+class ProtectedConstraintError(ValueError):
+    """Only an owner surface can remove a non-agent constraint."""
+
+
+class SeedConstraintRemovalError(ProtectedConstraintError):
     """Raised when an agent surface attempts to remove a frozen seed."""
 
 
@@ -349,7 +353,7 @@ def add(
         return constraint, _effective_after(scope, cons)
 
 
-def remove(cid: str, *, allow_seed: bool = True, scope: str = PROJECT_SCOPE) -> bool:
+def remove(cid: str, *, allow_seed: bool = True, scope: str = PROJECT_SCOPE, agent_only: bool = False) -> bool:
     """Remove a constraint from ``scope`` by exact id. False if not found.
 
     ``allow_seed=False`` performs the provenance check inside the same lock as
@@ -362,10 +366,12 @@ def remove(cid: str, *, allow_seed: bool = True, scope: str = PROJECT_SCOPE) -> 
         targets = [c for c in cons if c.get("id") == cid]
         if not targets:
             return False
-        if not allow_seed and any(c.get("source") == "seed" for c in targets):
+        if (agent_only or not allow_seed) and any(c.get("source") == "seed" for c in targets):
             raise SeedConstraintRemovalError(
                 "seed constraint removal is refused on agent-driven surfaces"
             )
+        if agent_only and (scope != PROJECT_SCOPE or any(c.get("source") != "agent" for c in targets)):
+            raise ProtectedConstraintError("only agent-authored project constraints may be removed")
         kept = [c for c in cons if c.get("id") != cid]
         _save_scope_unlocked(scope, kept)
         return True
