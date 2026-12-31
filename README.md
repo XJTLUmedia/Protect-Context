@@ -1,5 +1,7 @@
 # protect-context · Agent Guardrail Suite
 
+<img src="https://raw.githubusercontent.com/XJTLUmedia/Protect-Context/HEAD/logo.png" alt="Protect-Context logo" width="112" height="112" />
+
 **Durable context, real evidence, and a brake pedal for AI coding agents.**
 
 `protect-context` keeps the rules, decisions, and proof-of-work an agent needs in
@@ -7,6 +9,8 @@ front of it — then makes scope creep, unverified claims, and repeated failures
 visible *before* they cost you a session.
 
 <!-- mcp-name: io.github.XJTLUmedia/protect-context -->
+
+[Project logo (PNG)](https://raw.githubusercontent.com/XJTLUmedia/Protect-Context/HEAD/logo.png) · [Project preview (PNG)](https://raw.githubusercontent.com/XJTLUmedia/Protect-Context/HEAD/docs/images/agentscout-preview.png)
 
 [![XJTLUmedia/Protect-Context MCP server](https://glama.ai/mcp/servers/XJTLUmedia/Protect-Context/badges/score.svg)](https://glama.ai/mcp/servers/XJTLUmedia/Protect-Context)
 

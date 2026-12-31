@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Protect-Context logo</title>
+  <desc>A mint-green shield surrounds a project ledger and approved evidence check.</desc>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="#101923"/>
+  <path d="M256 77 414 135v112c0 93-63 157-158 193C161 404 98 340 98 247V135Z" fill="#172D37" stroke="#73D5B2" stroke-width="18" stroke-linejoin="round"/>
+  <path d="M214 166h-32c-14 0-24 10-24 24v132c0 14 10 24 24 24h32M298 166h32c14 0 24 10 24 24v55" fill="none" stroke="#A5B6C6" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M218 211h76M218 256h48" fill="none" stroke="#E6EEF5" stroke-width="18" stroke-linecap="round"/>
+  <path d="m253 309 31 31 77-82" fill="none" stroke="#73D5B2" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
