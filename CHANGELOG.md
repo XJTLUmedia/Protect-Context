@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.5.1 (experimental opt-in Orca integration)
+
+- Add fail-closed structured handoff advice and a scoped, read-only native-reader planner.
+- Exercise eight synthetic recovery scenarios covering revoked approval, reused
+  dispatch identifiers, fresh worker generation, and equal checkpoint revisions.
+- Do not infer authorization from saved notes or gate resolution.
+
+## 3.5.0
+
+- Add an opt-in, experimental Python CLI bridge to Orca Run state.
+- Save bounded, locally stored advisory notes with optimistic revision checks;
+  restore fresh native task, worker, gate, mail metadata and known worktree
+  state before using a checkpoint. Optional Claude Code SessionStart hook.
+- No automatic Orca mutations, consumed mail, task authorization or native
+  host-owned state; existing Pi and MCP interfaces are unchanged.
+
 ## 3.4.1
 
 - Require owner opt-in before running stored correction checks. Keep agent

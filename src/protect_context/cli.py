@@ -8,9 +8,13 @@ Every output ends with a one-line actionable "Nudge:".
 from __future__ import annotations
 
 import argparse
+import json
+import sys
 import os
 import shlex
 import subprocess
+
+from pathlib import Path
 
 from rich.console import Console
 
@@ -24,6 +28,7 @@ from . import (
     layers,
     loops,
     orientation,
+    orca,
     preflight,
     recall,
     report,
@@ -316,6 +321,54 @@ def cmd_orientation(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_orca(args: argparse.Namespace) -> int:
+    """Read Orca's live state; explicit local checkpoint writes only."""
+    if args.action == "claude-hook":
+        # Hooks print protocol JSON, never human-format CLI errors into stdout.
+        try:
+            raw = sys.stdin.buffer.read(64 * 1024 + 1)
+            if len(raw) > 64 * 1024:
+                raise orca.OrcaError("hook input too large")
+            event = json.loads(raw)
+            result = orca.claude_hook(orca.Client(), event) if isinstance(event, dict) else {}
+        except (orca.OrcaError, ValueError, OSError, RecursionError):
+            result = orca.hook_warning() if os.environ.get("ORCA_TERMINAL_HANDLE") or os.environ.get("ORCA_AGENT_SESSION_ID") else {}
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    try:
+        client = orca.Client()
+        run = args.run or client.current_run()
+    except (orca.OrcaError, OSError, ValueError):
+        if args.action == "restore" and args.json:
+            print(json.dumps({"run_id": args.run, "decision": "HOLD",
+                              "reason": "live_state_unavailable", "executed": False}))
+            return 2
+        raise
+    if args.action == "capture":
+        with Path(args.notes_file).open("rb") as file:
+            raw = file.read(orca.MAX_NOTES_BYTES + 1)
+        if len(raw) > orca.MAX_NOTES_BYTES:
+            raise orca.OrcaError("notes file exceeds 6000 bytes")
+        record = orca.capture(client, run, args.expected_revision, json.loads(raw))
+        result = {"run_id": run, "revision": record["revision"], "saved_at": record["saved_at"], "note_provenance": record["note_provenance"]}
+    else:
+        try:
+            result = orca.restore(client, run)
+        except (orca.OrcaError, OSError, ValueError, RecursionError):
+            if args.json:
+                print(json.dumps({"run_id": run, "decision": "HOLD",
+                                  "reason": "live_state_unavailable_or_invalid_checkpoint",
+                                  "executed": False}))
+                return 2
+            raise
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        _emit(json.dumps(result, ensure_ascii=False, indent=2))
+        _emit("Nudge: reconcile live state and recheck current approvals before acting; saved notes are unverified.")
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     # Same stdio server as `python -m protect_context.mcp_server`; this verb is
     # what the registry package entry launches (`uvx protect-context mcp`).
@@ -448,6 +501,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("orientation", help="bounded repo tree, languages, and conventions")
     sp.set_defaults(func=cmd_orientation)
+
+    sp = sub.add_parser("orca", help="experimental Orca Run checkpoint bridge (Python CLI)")
+    osp = sp.add_subparsers(dest="action", required=True)
+    capture = osp.add_parser("capture", help="record explicit advisory notes and current Run metadata")
+    capture.add_argument("--run", default=None, help="Run ID; otherwise the caller's bound Run")
+    capture.add_argument("--expected-revision", required=True, type=int, help="0 creates; other revisions must match")
+    capture.add_argument("--notes-file", required=True, help="JSON object of bounded checkpoint fields")
+    capture.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    restore = osp.add_parser("restore", help="re-read native Run metadata and compare with checkpoint")
+    restore.add_argument("--run", default=None, help="Run ID; otherwise the caller's bound Run")
+    restore.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    osp.add_parser("claude-hook", help="opt-in Claude Code SessionStart hook; JSON stdin/stdout")
+    sp.set_defaults(func=cmd_orca)
 
     sp = sub.add_parser("mcp", help="serve the MCP tools on stdio (terminal session)")
     sp.set_defaults(func=cmd_mcp)

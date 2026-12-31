@@ -11,6 +11,6 @@ from . import vendored
 
 vendored.activate()
 
-__version__ = "3.4.1"
+__version__ = "3.5.1"
 
 __all__ = ["__version__", "vendored"]

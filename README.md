@@ -238,6 +238,10 @@ path, is copied in full under [`docs/integrations/`](./docs/integrations):
 - [Gemini CLI](./docs/integrations/gemini-cli.md)
 - [pi](./docs/integrations/pi.md)
 
+**Experimental Python CLI feature:** [Orca Run checkpoints](./docs/integrations/orca.md)
+combine bounded advisory notes with fresh native Orca metadata. Not an
+Orca-owned durable state implementation; live-host validation is pending.
+
 #### From a checkout
 
 An editable install uses that environment's interpreter:
