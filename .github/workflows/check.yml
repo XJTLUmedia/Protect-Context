@@ -42,6 +42,7 @@ jobs:
           python-version: "3.12"
       - run: pip install -e .
       - run: npm ci --ignore-scripts
+      - run: python scripts/check_release.py
       - run: node scripts/build_lexicon.mjs --check
       - run: npm run check
       - run: npm pack --dry-run --ignore-scripts
